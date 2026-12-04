@@ -1,0 +1,12 @@
+# Project Master Plan — `NetworkMonitor` Android (`sasagaber0-afk/network-monitor-android`)
+
+- **Product Target:** Full functional parity port of macOS `NetworkMonitor` (`com.myapps.NetworkMonitor`) to native Kotlin Android (`com.myapps.networkmonitor`, `minSdk = 26`, `targetSdk = 35`).
+- **Source Baseline:** 30 macOS Swift 6 files (`33,075 LOC`), 147 Swift XCTests, Cloudflare Worker (`2,849` source LOC / 10 tests), iOS Scriptable Companion, and **120 verified features (`F-001`–`F-120`)**.
+- **Permanent Constraints:** Physical Android phone ONLY (zero emulators/AVDs, zero macOS runtime execution); cached GitHub Actions CI/CD builds to conserve local disk (`11 GiB` free) and internet bandwidth; strict 4-state feature parity honesty.
+
+## Execution Waves & Milestones
+1. **Wave A (Phase 1):** Repo, GitHub remote, PKCS#12 release signing keystore & secrets, Phase 0.5 Audit, 12-module Gradle skeleton, `:core:model`, `:core:security` (Tink/Keystore), `:core:database` (Room WAL + 8 tables w/ FKs + `UsageAccumulator` + CSV/Backup), GitHub CI/Release workflows.
+2. **Wave B (Phases 2–4):** `:core:network` (NO_PROXY OkHttp, UDP DNS, Diagnostics RTT/SpeedTest), `:core:monitoring` (TrafficStats, ConnectivityManager, BSSID fingerprint, HotspotClassifier, `NetworkStatsManager`, UPnP SOAP), `:core:router` (all 43 Huawei B535-933 HiLink endpoints, SCRAM-SHA256, RSA-OAEP `;enc`), `:core:vodafone` (Keycloak OAuth2, HAR, 6 DXL decoders, cURL/Arabic DOM scrapers, WebView JS bridge), + unit/`MockWebServer` suites.
+3. **Wave C (Phases 5–7 Core):** `:core:vpn` (IPv4+IPv6 local `VpnService`, per-UID blocking & token-bucket shaper, DNS/DoT/DoH/TLS-SNI Guard, Fail-Closed Kill-Switch, optional LAN `:18890` proxy), `:core:companion` (Cloudflare Worker + Telegram Bot w/ full HTML escaping), `:core:analytics` (charts/rollups/prune), `:core:updater` (Play flavor vs GitHub flavor SHA-256 + cert-pinned `PackageInstaller` OTA), + unit tests.
+4. **Wave D (Full UI, Services, Widgets & Localization):** Complete Material 3 Compose app (5 tabs + TopBar routes `Analytics`/`Settings`/`ISP WebView` + 6 Huawei Router tabs including wired `F-097`/`F-109`), Foreground Service persistent ticker, Quick Settings Tile, Jetpack Glance Home Widgets, Bilingual EN/AR RTL strings.
+5. **Wave E (Phases 8–10):** Adversarial code/security/parity review -> fixes -> full CI pass -> continuity docs update -> signed tag `v1.0.0` GitHub Release (APK + AAB + `SHA256SUMS.txt` + `version.json`) -> physical Android device acceptance checklist ready for user phone testing.

@@ -1,0 +1,390 @@
+package com.myapps.networkmonitor.core.database
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import androidx.room.Database
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.room.withTransaction
+import androidx.sqlite.db.SimpleSQLiteQuery
+import androidx.sqlite.db.SupportSQLiteDatabase
+import com.myapps.networkmonitor.core.model.AppQuotaAction
+import com.myapps.networkmonitor.core.model.AppRuleRecord
+import com.myapps.networkmonitor.core.model.BillingCycleCalculator
+import com.myapps.networkmonitor.core.model.HotspotConfidence
+import com.myapps.networkmonitor.core.model.NetworkIdentity
+import com.myapps.networkmonitor.core.model.NetworkTransportType
+import com.myapps.networkmonitor.core.model.RouterDevicePolicyRecord
+import com.myapps.networkmonitor.core.model.RouterScheduleMode
+import com.myapps.networkmonitor.core.model.VodafoneAccountState
+import com.myapps.networkmonitor.core.security.SecretVault
+import com.myapps.networkmonitor.core.security.TinkSecretVault
+import dagger.Module
+import dagger.Provides
+import dagger.hilt.InstallIn
+import dagger.hilt.android.qualifiers.ApplicationContext
+import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.io.OutputStream
+import java.time.Instant
+import java.time.format.DateTimeFormatter
+import javax.inject.Singleton
+
+@Database(
+    entities = [
+        NetworkEntity::class,
+        UsageHourlyEntity::class,
+        AppRuleEntity::class,
+        AppUsageHourlyEntity::class,
+        NetworkQuotaProfileEntity::class,
+        VodafoneAccountStateEntity::class,
+        RouterDevicePolicyEntity::class,
+        RouterPerDeviceSiteBlockEntity::class,
+    ],
+    version = 1,
+    exportSchema = true,
+)
+abstract class UsageStoreDatabase : RoomDatabase() {
+    abstract fun networkDao(): NetworkDao
+    abstract fun usageHourlyDao(): UsageHourlyDao
+    abstract fun appRuleDao(): AppRuleDao
+    abstract fun appUsageHourlyDao(): AppUsageHourlyDao
+    abstract fun quotaProfileDao(): NetworkQuotaProfileDao
+    abstract fun vodafoneDao(): VodafoneAccountStateDao
+    abstract fun routerPolicyDao(): RouterPolicyDao
+    abstract fun maintenanceDao(): MaintenanceDao
+
+    companion object {
+        const val DB_NAME = "UsageStore.sqlite"
+    }
+}
+
+object DatabaseIntegrityGuard {
+    fun quarantineIfCorrupt(dbFile: File, nowEpochMs: Long = System.currentTimeMillis()): Boolean {
+        if (!dbFile.exists()) return false
+        val isHealthy = runCatching {
+            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                db.rawQuery("PRAGMA quick_check;", null).use { cursor ->
+                    cursor.moveToFirst() && cursor.getString(0).equals("ok", ignoreCase = true)
+                }
+            }
+        }.getOrDefault(false)
+        if (isHealthy) return false
+
+        val suffix = ".corrupt.$nowEpochMs"
+        dbFile.renameTo(File(dbFile.parentFile, dbFile.name + suffix))
+        val wal = File(dbFile.parentFile, "${dbFile.name}-wal")
+        if (wal.exists()) wal.renameTo(File(dbFile.parentFile, wal.name + suffix))
+        val shm = File(dbFile.parentFile, "${dbFile.name}-shm")
+        if (shm.exists()) shm.delete()
+        return true
+    }
+}
+
+/**
+ * High-level repository wrapping Room, Tink SecretVault, CSV Export, and WAL Backup.
+ * Ensures zero plaintext credentials hit SQLite while preserving full macOS data contracts.
+ */
+@Singleton
+class NetworkDatabaseRepository(
+    val db: UsageStoreDatabase,
+    private val secretVault: SecretVault,
+    private val json: Json = Json { ignoreUnknownKeys = true; encodeDefaults = true },
+) {
+    suspend fun ensureNetwork(identity: NetworkIdentity, nowEpochSec: Long = Instant.now().epochSecond) {
+        db.networkDao().upsertPreservingOverrides(
+            NetworkEntity(
+                id = identity.fingerprintId,
+                ssid = identity.ssid,
+                bssid = identity.gatewayMac,
+                gatewayMac = identity.gatewayMac,
+                gatewayIp = identity.gatewayIp,
+                subnetCidr = identity.subnetCidr,
+                interfaceName = identity.interfaceName,
+                transportType = identity.transportType.wireValue,
+                isHotspot = identity.isHotspot,
+                confidence = identity.confidence.wireValue,
+                userOverrideHotspot = identity.userOverrideHotspot,
+                userFriendlyName = identity.userFriendlyName,
+                firstSeen = nowEpochSec,
+                lastSeen = nowEpochSec,
+            )
+        )
+    }
+
+    suspend fun flushHourlyBuckets(buckets: List<HourlyUsageDelta>, nowEpochSec: Long = Instant.now().epochSecond) {
+        if (buckets.isEmpty()) return
+        db.withTransaction {
+            val networkTotals = linkedMapOf<String, Pair<Long, Long>>()
+            for (b in buckets) {
+                if (b.bytesIn == 0L && b.bytesOut == 0L) continue
+                db.usageHourlyDao().upsertAdd(b.networkId, b.bucketStartEpochSec, b.bytesIn, b.bytesOut)
+                val prev = networkTotals[b.networkId] ?: (0L to 0L)
+                networkTotals[b.networkId] = (prev.first + b.bytesIn) to (prev.second + b.bytesOut)
+            }
+            for ((netId, totals) in networkTotals) {
+                db.networkDao().addLifetimeBytes(netId, totals.first, totals.second, nowEpochSec)
+            }
+        }
+    }
+
+    suspend fun saveVodafoneState(state: VodafoneAccountState, nowEpochSec: Long = Instant.now().epochSecond) {
+        // Store sensitive OAuth tokens, cookies, cURLs, Telegram bot token, and Cloudflare secret ONLY in Tink vault.
+        val secretsBundle = VodafoneSecretsBundle(
+            oauthSession = state.oauthSession,
+            capturedRequests = state.metadata.capturedRequests,
+            telegramBotToken = state.companionConfig.telegramBotToken,
+            cloudflareApiSecret = state.companionConfig.cloudflareApiSecret,
+        )
+        secretVault.putSecret(
+            TinkSecretVault.vodafoneAccountSecretKey(state.accountKey),
+            json.encodeToString(secretsBundle),
+        )
+
+        val redacted = state.copy(
+            oauthSession = state.oauthSession?.copy(accessToken = "", refreshToken = "", cookiesHeader = ""),
+            metadata = state.metadata.copy(
+                capturedRequests = state.metadata.capturedRequests.map {
+                    it.copy(curlCommand = "[ENCRYPTED_IN_KEYSTORE]")
+                },
+            ),
+            companionConfig = state.companionConfig.copy(
+                telegramBotToken = "",
+                cloudflareApiSecret = "",
+            ),
+        )
+        db.vodafoneDao().upsert(
+            VodafoneAccountStateEntity(
+                accountKey = state.accountKey,
+                redactedStateJson = json.encodeToString(redacted),
+                updatedAt = nowEpochSec,
+            )
+        )
+    }
+
+    suspend fun loadVodafoneState(accountKey: String = "vodafone_egypt"): VodafoneAccountState? {
+        val row = db.vodafoneDao().getByKey(accountKey) ?: return null
+        val redacted = runCatching { json.decodeFromString<VodafoneAccountState>(row.redactedStateJson) }.getOrNull()
+            ?: return null
+        val secretsRaw = secretVault.getSecret(TinkSecretVault.vodafoneAccountSecretKey(accountKey))
+        val secrets = secretsRaw?.let { runCatching { json.decodeFromString<VodafoneSecretsBundle>(it) }.getOrNull() }
+        return if (secrets != null) {
+            redacted.copy(
+                oauthSession = secrets.oauthSession ?: redacted.oauthSession,
+                metadata = redacted.metadata.copy(
+                    capturedRequests = secrets.capturedRequests.ifEmpty { redacted.metadata.capturedRequests },
+                ),
+                companionConfig = redacted.companionConfig.copy(
+                    telegramBotToken = secrets.telegramBotToken,
+                    cloudflareApiSecret = secrets.cloudflareApiSecret,
+                ),
+            )
+        } else {
+            redacted
+        }
+    }
+
+    suspend fun exportUsageCsv(output: OutputStream, nowEpochSec: Long = Instant.now().epochSecond) {
+        val networks = db.networkDao().getAll()
+        val sb = StringBuilder()
+        sb.append(
+            "network_id,display_name,interface,transport_type,is_hotspot,user_override_hotspot," +
+                "gateway_ip,gateway_mac,subnet_cidr,monthly_quota_bytes,billing_cycle_day," +
+                "cycle_bytes_in,cycle_bytes_out,total_bytes_in,total_bytes_out,first_seen_iso8601,last_seen_iso8601\n"
+        )
+        for (n in networks) {
+            val cycleStart = BillingCycleCalculator.cycleStartEpochSec(nowEpochSec, n.billingCycleDay)
+            val cycleUsage = db.usageHourlyDao().sumSince(n.id, cycleStart)
+            val name = n.userFriendlyName ?: n.ssid ?: n.interfaceName
+            val overrideStr = when (n.userOverrideHotspot) {
+                true -> "true"
+                false -> "false"
+                null -> ""
+            }
+            val row = listOf(
+                n.id,
+                name,
+                n.interfaceName,
+                n.transportType,
+                n.isHotspot.toString(),
+                overrideStr,
+                n.gatewayIp ?: "",
+                n.gatewayMac ?: "",
+                n.subnetCidr ?: "",
+                n.monthlyQuotaBytes?.toString() ?: "",
+                n.billingCycleDay.toString(),
+                cycleUsage.totalIn.toString(),
+                cycleUsage.totalOut.toString(),
+                n.totalBytesIn.toString(),
+                n.totalBytesOut.toString(),
+                DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochSecond(n.firstSeen)),
+                DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochSecond(n.lastSeen)),
+            )
+            sb.append(row.joinToString(",") { CsvExporter.escape(it) }).append('\n')
+        }
+        withContext(Dispatchers.IO) {
+            output.write(sb.toString().toByteArray(Charsets.UTF_8))
+            output.flush()
+        }
+    }
+
+    suspend fun backupSqlite(context: Context, destOutput: OutputStream): Boolean {
+        db.maintenanceDao().checkpoint(SimpleSQLiteQuery("PRAGMA wal_checkpoint(TRUNCATE)"))
+        val dbFile = context.getDatabasePath(UsageStoreDatabase.DB_NAME)
+        if (!dbFile.exists()) return false
+        withContext(Dispatchers.IO) {
+            dbFile.inputStream().use { input ->
+                input.copyTo(destOutput)
+            }
+            destOutput.flush()
+        }
+        return true
+    }
+
+    suspend fun saveAppRule(rule: AppRuleRecord) {
+        db.appRuleDao().upsert(
+            AppRuleEntity(
+                appId = rule.appId,
+                displayName = rule.displayName,
+                quotaBytes = rule.quotaBytes,
+                quotaHotspotOnly = rule.quotaHotspotOnly,
+                quotaAction = rule.quotaAction.wireValue,
+                downloadLimitBps = rule.downloadLimitBps,
+                uploadLimitBps = rule.uploadLimitBps,
+                hotspotShieldBlocked = rule.hotspotShieldBlocked,
+            )
+        )
+    }
+
+    suspend fun getAppRules(): List<AppRuleRecord> =
+        db.appRuleDao().getAll().map { it.toModel() }
+
+    suspend fun upsertRouterPolicy(record: RouterDevicePolicyRecord) {
+        db.routerPolicyDao().upsertPolicy(
+            RouterDevicePolicyEntity(
+                id = record.id,
+                networkId = record.networkId,
+                macAddress = record.macAddress,
+                nickname = record.nickname,
+                isManuallyBlocked = record.isManuallyBlocked,
+                dailyQuotaBytes = record.dailyQuotaBytes,
+                monthlyQuotaBytes = record.monthlyQuotaBytes,
+                downloadLimitKbps = record.downloadLimitKbps,
+                uploadLimitKbps = record.uploadLimitKbps,
+                scheduleEnabled = record.scheduleEnabled,
+                scheduleMode = record.scheduleMode.wireValue,
+                scheduleDaysMask = record.scheduleDaysMask,
+                scheduleStartMin = record.scheduleStartMin,
+                scheduleEndMin = record.scheduleEndMin,
+                todayUsedBytes = record.todayUsedBytes,
+                monthUsedBytes = record.monthUsedBytes,
+                lastRawRxBytes = record.lastRawRxBytes,
+                lastRawTxBytes = record.lastRawTxBytes,
+                usageDayKey = record.usageDayKey,
+                usageMonthKey = record.usageMonthKey,
+                autoBlockedReason = record.autoBlockedReason,
+            )
+        )
+    }
+}
+
+@kotlinx.serialization.Serializable
+private data class VodafoneSecretsBundle(
+    val oauthSession: com.myapps.networkmonitor.core.model.VodafoneOAuthSession? = null,
+    val capturedRequests: List<com.myapps.networkmonitor.core.model.TelecomCapturedRequest> = emptyList(),
+    val telegramBotToken: String = "",
+    val cloudflareApiSecret: String = "",
+)
+
+fun AppRuleEntity.toModel(): AppRuleRecord = AppRuleRecord(
+    appId = appId,
+    displayName = displayName,
+    quotaBytes = quotaBytes,
+    quotaHotspotOnly = quotaHotspotOnly,
+    quotaAction = AppQuotaAction.entries.firstOrNull { it.wireValue == quotaAction } ?: AppQuotaAction.NOTIFY,
+    downloadLimitBps = downloadLimitBps,
+    uploadLimitBps = uploadLimitBps,
+    hotspotShieldBlocked = hotspotShieldBlocked,
+)
+
+fun RouterDevicePolicyEntity.toModel(): RouterDevicePolicyRecord = RouterDevicePolicyRecord(
+    id = id,
+    networkId = networkId,
+    macAddress = macAddress,
+    nickname = nickname,
+    isManuallyBlocked = isManuallyBlocked,
+    dailyQuotaBytes = dailyQuotaBytes,
+    monthlyQuotaBytes = monthlyQuotaBytes,
+    downloadLimitKbps = downloadLimitKbps,
+    uploadLimitKbps = uploadLimitKbps,
+    scheduleEnabled = scheduleEnabled,
+    scheduleMode = RouterScheduleMode.entries.firstOrNull { it.wireValue == scheduleMode }
+        ?: RouterScheduleMode.ALLOW_ONLY_DURING_WINDOW,
+    scheduleDaysMask = scheduleDaysMask,
+    scheduleStartMin = scheduleStartMin,
+    scheduleEndMin = scheduleEndMin,
+    todayUsedBytes = todayUsedBytes,
+    monthUsedBytes = monthUsedBytes,
+    lastRawRxBytes = lastRawRxBytes,
+    lastRawTxBytes = lastRawTxBytes,
+    usageDayKey = usageDayKey,
+    usageMonthKey = usageMonthKey,
+    autoBlockedReason = autoBlockedReason,
+)
+
+fun NetworkEntity.toIdentity(): NetworkIdentity = NetworkIdentity(
+    fingerprintId = id,
+    gatewayMac = gatewayMac,
+    gatewayIp = gatewayIp,
+    subnetCidr = subnetCidr,
+    interfaceName = interfaceName,
+    transportType = NetworkTransportType.entries.firstOrNull { it.wireValue == transportType } ?: NetworkTransportType.OTHER,
+    ssid = ssid,
+    isHotspot = isHotspot,
+    confidence = HotspotConfidence.entries.firstOrNull { it.wireValue == confidence } ?: HotspotConfidence.UNMETERED,
+    score = 0,
+    userFriendlyName = userFriendlyName,
+    userOverrideHotspot = userOverrideHotspot,
+)
+
+object CsvExporter {
+    fun escape(value: String): String {
+        val needsQuotes = value.any { it == ',' || it == '"' || it == '\n' || it == '\r' }
+        if (!needsQuotes) return value
+        return "\"" + value.replace("\"", "\"\"") + "\""
+    }
+}
+
+@Module
+@InstallIn(SingletonComponent::class)
+object DatabaseModule {
+    @Provides
+    @Singleton
+    fun provideUsageStoreDatabase(@ApplicationContext context: Context): UsageStoreDatabase {
+        val dbFile = context.getDatabasePath(UsageStoreDatabase.DB_NAME)
+        DatabaseIntegrityGuard.quarantineIfCorrupt(dbFile)
+        return Room.databaseBuilder(context, UsageStoreDatabase::class.java, UsageStoreDatabase.DB_NAME)
+            .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
+            .addCallback(object : RoomDatabase.Callback() {
+                override fun onOpen(db: SupportSQLiteDatabase) {
+                    super.onOpen(db)
+                    db.execSQL("PRAGMA foreign_keys=ON;")
+                    db.execSQL("PRAGMA synchronous=NORMAL;")
+                    db.execSQL("PRAGMA temp_store=MEMORY;")
+                    db.execSQL("PRAGMA wal_autocheckpoint=200;")
+                }
+            })
+            .build()
+    }
+
+    @Provides
+    @Singleton
+    fun provideNetworkDatabaseRepository(
+        db: UsageStoreDatabase,
+        secretVault: SecretVault,
+    ): NetworkDatabaseRepository = NetworkDatabaseRepository(db, secretVault)
+}

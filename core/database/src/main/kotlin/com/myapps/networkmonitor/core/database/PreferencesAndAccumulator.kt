@@ -1,0 +1,238 @@
+package com.myapps.networkmonitor.core.database
+
+import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.myapps.networkmonitor.core.model.MenuBarContentMode
+import com.myapps.networkmonitor.core.model.NetworkIdentity
+import com.myapps.networkmonitor.core.model.SpeedDisplayUnit
+import com.myapps.networkmonitor.core.model.TickerDisplayStyle
+import com.myapps.networkmonitor.core.model.TrafficTick
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.time.Instant
+import javax.inject.Inject
+import javax.inject.Singleton
+
+private val Context.dataStore by preferencesDataStore(name = "network_monitor_prefs")
+
+data class UserPreferences(
+    val tickerStyle: TickerDisplayStyle = TickerDisplayStyle.SINGLE_LINE,
+    val contentMode: MenuBarContentMode = MenuBarContentMode.DOWN_AND_UP,
+    val speedDisplayUnit: SpeedDisplayUnit = SpeedDisplayUnit.BYTES_PER_SECOND,
+    val hotspotShieldEnabled: Boolean = false,
+    val appLanguage: String = "system", // system | en | ar | mixed
+    val launchAtBootEnabled: Boolean = true,
+)
+
+@Singleton
+class PreferencesStore @Inject constructor(
+    @ApplicationContext private val context: Context,
+) {
+    private object Keys {
+        val TICKER_STYLE = stringPreferencesKey("statusBarDisplayStyle")
+        val CONTENT_MODE = stringPreferencesKey("menuBarContentMode")
+        val SPEED_UNIT = stringPreferencesKey("speedDisplayUnit")
+        val HOTSPOT_SHIELD = booleanPreferencesKey("hotspotShieldEnabled")
+        val LANGUAGE = stringPreferencesKey("appLanguage")
+        val LAUNCH_AT_BOOT = booleanPreferencesKey("launchAtBoot")
+    }
+
+    val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { prefs ->
+        UserPreferences(
+            tickerStyle = TickerDisplayStyle.entries.firstOrNull { it.wireValue == prefs[Keys.TICKER_STYLE] }
+                ?: TickerDisplayStyle.SINGLE_LINE,
+            contentMode = MenuBarContentMode.entries.firstOrNull { it.wireValue == prefs[Keys.CONTENT_MODE] }
+                ?: MenuBarContentMode.DOWN_AND_UP,
+            speedDisplayUnit = SpeedDisplayUnit.entries.firstOrNull { it.wireValue == prefs[Keys.SPEED_UNIT] }
+                ?: SpeedDisplayUnit.BYTES_PER_SECOND,
+            hotspotShieldEnabled = prefs[Keys.HOTSPOT_SHIELD] ?: false,
+            appLanguage = prefs[Keys.LANGUAGE] ?: "system",
+            launchAtBootEnabled = prefs[Keys.LAUNCH_AT_BOOT] ?: true,
+        )
+    }
+
+    suspend fun setSpeedDisplayUnit(unit: SpeedDisplayUnit) {
+        context.dataStore.edit { it[Keys.SPEED_UNIT] = unit.wireValue }
+    }
+
+    suspend fun setHotspotShieldEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.HOTSPOT_SHIELD] = enabled }
+    }
+
+    suspend fun setTickerStyle(style: TickerDisplayStyle) {
+        context.dataStore.edit { it[Keys.TICKER_STYLE] = style.wireValue }
+    }
+
+    suspend fun setContentMode(mode: MenuBarContentMode) {
+        context.dataStore.edit { it[Keys.CONTENT_MODE] = mode.wireValue }
+    }
+
+    suspend fun setAppLanguage(lang: String) {
+        context.dataStore.edit { it[Keys.LANGUAGE] = lang }
+    }
+
+    suspend fun setLaunchAtBoot(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.LAUNCH_AT_BOOT] = enabled }
+    }
+}
+
+enum class FlushTrigger(val wireValue: String) {
+    TIMER("timer_elapsed"),
+    VOLUME_DELTA("volume_delta_10mb"),
+    NETWORK_HANDOVER("network_handover"),
+    SYSTEM_SLEEP("system_sleep"),
+    TERMINATION("app_termination"),
+    MANUAL("manual"),
+}
+
+data class HourlyUsageDelta(
+    val networkId: String,
+    val bucketStartEpochSec: Long,
+    val bytesIn: Long,
+    val bytesOut: Long,
+)
+
+private data class BucketKey(val networkId: String, val bucketStartEpochSec: Long)
+private data class MutableDelta(var bytesIn: Long = 0L, var bytesOut: Long = 0L)
+
+/**
+ * In-RAM hourly usage buffer matching UsageAccumulator.swift:
+ * batches 1Hz ticks into 3600s buckets and flushes on timer (15s default),
+ * 10 MiB threshold, network handover, system sleep/screen-off, and service teardown.
+ * Retains uncommitted RAM deltas safely if a SQLite flush fails.
+ */
+@Singleton
+class UsageAccumulator(
+    private val flushIntervalMs: Long = 15_000L,
+    private val volumeThresholdBytes: Long = 10L * 1024L * 1024L,
+    private val onEnsureNetwork: suspend (NetworkIdentity) -> Unit,
+    private val onFlushBuckets: suspend (List<HourlyUsageDelta>) -> Unit,
+    private val onLoadLifetimeBytes: suspend (String) -> Pair<Long, Long>,
+) {
+    private val mutex = Mutex()
+    private val buffer = linkedMapOf<BucketKey, MutableDelta>()
+    private var uncommittedIn = 0L
+    private var uncommittedOut = 0L
+    private var activeNetwork: NetworkIdentity? = null
+    private var activeLifetimeIn = 0L
+    private var activeLifetimeOut = 0L
+    private var lastFlushMs = System.currentTimeMillis()
+    private var timerJob: Job? = null
+
+    fun start(scope: CoroutineScope) {
+        if (timerJob?.isActive == true) return
+        val checkStepMs = flushIntervalMs.coerceIn(200L, 5_000L)
+        timerJob = scope.launch(Dispatchers.Default) {
+            while (isActive) {
+                delay(checkStepMs)
+                val shouldFlush = mutex.withLock {
+                    (uncommittedIn + uncommittedOut) > 0L && (System.currentTimeMillis() - lastFlushMs) >= flushIntervalMs
+                }
+                if (shouldFlush) {
+                    runCatching { flush(FlushTrigger.TIMER) }
+                }
+            }
+        }
+    }
+
+    suspend fun stop() {
+        timerJob?.cancel()
+        timerJob = null
+        runCatching { flush(FlushTrigger.TERMINATION) }
+    }
+
+    suspend fun setActiveNetwork(network: NetworkIdentity?) {
+        val handoverFlushNeeded = mutex.withLock {
+            val changed = activeNetwork?.fingerprintId != network?.fingerprintId
+            changed && (uncommittedIn + uncommittedOut) > 0L
+        }
+        if (handoverFlushNeeded) {
+            runCatching { flush(FlushTrigger.NETWORK_HANDOVER) }
+        }
+        if (network != null) {
+            runCatching { onEnsureNetwork(network) }
+        }
+        val loaded = if (network != null) runCatching { onLoadLifetimeBytes(network.fingerprintId) }.getOrDefault(0L to 0L) else (0L to 0L)
+        mutex.withLock {
+            activeNetwork = network
+            activeLifetimeIn = loaded.first
+            activeLifetimeOut = loaded.second
+        }
+    }
+
+    suspend fun record(tick: TrafficTick) {
+        if (tick.bytesInDelta <= 0L && tick.bytesOutDelta <= 0L) return
+        val hitThreshold = mutex.withLock {
+            val net = activeNetwork ?: return@withLock false
+            val epochSec = tick.timestampEpochMs / 1000L
+            val bucketStart = (epochSec / 3600L) * 3600L
+            val key = BucketKey(net.fingerprintId, bucketStart)
+            val delta = buffer.getOrPut(key) { MutableDelta() }
+            delta.bytesIn += tick.bytesInDelta
+            delta.bytesOut += tick.bytesOutDelta
+            uncommittedIn += tick.bytesInDelta
+            uncommittedOut += tick.bytesOutDelta
+            activeLifetimeIn += tick.bytesInDelta
+            activeLifetimeOut += tick.bytesOutDelta
+            (uncommittedIn + uncommittedOut) >= volumeThresholdBytes
+        }
+        if (hitThreshold) {
+            runCatching { flush(FlushTrigger.VOLUME_DELTA) }
+        }
+    }
+
+    suspend fun uncommittedTotalFor(networkId: String, sinceEpochSec: Long = 0L): Pair<Long, Long> = mutex.withLock {
+        val sinceBucket = (sinceEpochSec / 3600L) * 3600L
+        var sumIn = 0L
+        var sumOut = 0L
+        for ((k, v) in buffer) {
+            if (k.networkId == networkId && k.bucketStartEpochSec >= sinceBucket) {
+                sumIn += v.bytesIn
+                sumOut += v.bytesOut
+            }
+        }
+        sumIn to sumOut
+    }
+
+    suspend fun activeLifetimeTotals(): Pair<Long, Long> = mutex.withLock {
+        activeLifetimeIn to activeLifetimeOut
+    }
+
+    suspend fun flush(@Suppress("UNUSED_PARAMETER") trigger: FlushTrigger = FlushTrigger.MANUAL) {
+        val snapshot = mutex.withLock {
+            if (buffer.isEmpty()) return
+            buffer.entries.map { (k, v) ->
+                HourlyUsageDelta(k.networkId, k.bucketStartEpochSec, v.bytesIn, v.bytesOut)
+            }
+        }
+        // Perform SQLite commit outside lock; retain buffer untouched if commit throws!
+        onFlushBuckets(snapshot)
+
+        mutex.withLock {
+            for (item in snapshot) {
+                val key = BucketKey(item.networkId, item.bucketStartEpochSec)
+                val live = buffer[key] ?: continue
+                live.bytesIn = (live.bytesIn - item.bytesIn).coerceAtLeast(0L)
+                live.bytesOut = (live.bytesOut - item.bytesOut).coerceAtLeast(0L)
+                if (live.bytesIn == 0L && live.bytesOut == 0L) {
+                    buffer.remove(key)
+                }
+                uncommittedIn = (uncommittedIn - item.bytesIn).coerceAtLeast(0L)
+                uncommittedOut = (uncommittedOut - item.bytesOut).coerceAtLeast(0L)
+            }
+            lastFlushMs = Instant.now().toEpochMilli()
+        }
+    }
+}
