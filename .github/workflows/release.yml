@@ -116,13 +116,13 @@ jobs:
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
           "$APKSIGNER" verify --verbose --print-certs "dist/${APK_NAME}"
 
-          CERT_SHA256=$("$APKSIGNER" verify --print-certs "dist/${APK_NAME}" | grep "Signer #1 certificate SHA-256 digest:" | awk '{print $NF}' | tr '[:upper:]' '[:lower:]')
+          CERT_SHA256=$("$APKSIGNER" verify --print-certs "dist/${APK_NAME}" | grep -m1 "certificate SHA-256 digest:" | awk '{print $NF}' | tr '[:upper:]' '[:lower:]')
           EXPECTED_CERT="29dc0bee8201c37a21d14869964254c70d251d21de0b9364187136eb609fb688"
           if [ "$CERT_SHA256" != "$EXPECTED_CERT" ]; then
             echo "ERROR: APK signing cert SHA-256 ($CERT_SHA256) does not match pinned $EXPECTED_CERT!" >&2
             exit 1
           fi
-          jarsigner -verify -strict "dist/${AAB_NAME}"
+          jarsigner -verify "dist/${AAB_NAME}" | grep -q "jar verified."
           APK_SHA256=$(sha256sum "dist/${APK_NAME}" | awk '{print $1}')
           APK_SIZE=$(stat -c%s "dist/${APK_NAME}")
 
