@@ -493,24 +493,35 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    fun setGuardMode(mode: VodafoneGatewayMode, customBlockedDomains: List<String> = uiState.value.vodafoneState.gatewayConfig.customBlockedDomains) =
-        viewModelScope.launch {
-            runtimeHub.setGatewayModeAndNotify(mode, customBlockedDomains)
-            vpnController.setGuardMode(mode, customBlockedDomains)
-        }
+    private suspend fun applyGuardMode(
+        mode: VodafoneGatewayMode,
+        customBlockedDomains: List<String>,
+    ) {
+        runtimeHub.setGatewayModeAndNotify(mode, customBlockedDomains)
+        vpnController.setGuardMode(mode, customBlockedDomains)
+    }
+
+    fun setGuardMode(
+        mode: VodafoneGatewayMode,
+        customBlockedDomains: List<String> = uiState.value.vodafoneState.gatewayConfig.customBlockedDomains,
+    ) = viewModelScope.launch {
+        applyGuardMode(mode, customBlockedDomains)
+    }
 
     fun addCustomBlockedDomain(domain: String) = viewModelScope.launch {
         val clean = domain.lowercase().filterNot { it.isWhitespace() }.trim('.')
         if (clean.isEmpty()) return@launch
+        runtimeHub.ensureLoaded()
         val curCfg = uiState.value.vodafoneState.gatewayConfig
         val nextDomains = (curCfg.customBlockedDomains + clean).distinct()
-        setGuardMode(curCfg.mode, nextDomains)
+        applyGuardMode(curCfg.mode, nextDomains)
     }
 
     fun removeCustomBlockedDomain(domain: String) = viewModelScope.launch {
+        runtimeHub.ensureLoaded()
         val curCfg = uiState.value.vodafoneState.gatewayConfig
         val nextDomains = curCfg.customBlockedDomains.filterNot { it.equals(domain, ignoreCase = true) }
-        setGuardMode(curCfg.mode, nextDomains)
+        applyGuardMode(curCfg.mode, nextDomains)
     }
 
     // MARK: - Apps & Local VPN Guard
