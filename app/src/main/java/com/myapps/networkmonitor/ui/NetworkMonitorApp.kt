@@ -56,7 +56,7 @@ import com.myapps.networkmonitor.ui.screens.VodafoneScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
-internal object Routes {
+private object Routes {
     const val OVERVIEW = "overview"
     const val APPS = "apps"
     const val ROUTER = "router"
@@ -65,9 +65,18 @@ internal object Routes {
     const val ANALYTICS = "analytics"
     const val SETTINGS = "settings"
     const val ISP_WEB_LOGIN = "isp_web_login"
-
-    val allRoutes = listOf(OVERVIEW, APPS, ROUTER, VODAFONE, QUALITY, ANALYTICS, SETTINGS, ISP_WEB_LOGIN)
 }
+
+internal val ALL_APP_ROUTES = listOf(
+    Routes.OVERVIEW,
+    Routes.APPS,
+    Routes.ROUTER,
+    Routes.VODAFONE,
+    Routes.QUALITY,
+    Routes.ANALYTICS,
+    Routes.SETTINGS,
+    Routes.ISP_WEB_LOGIN,
+)
 
 private data class BottomTab(val route: String, val label: String, val icon: ImageVector)
 

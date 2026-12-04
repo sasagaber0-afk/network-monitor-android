@@ -16,8 +16,8 @@ import com.myapps.networkmonitor.core.model.AppRuleRecord
 import com.myapps.networkmonitor.core.model.VodafoneAccountState
 import com.myapps.networkmonitor.core.model.VodafoneOAuthSession
 import com.myapps.networkmonitor.service.NetworkMonitorService
+import com.myapps.networkmonitor.ui.ALL_APP_ROUTES
 import com.myapps.networkmonitor.ui.MainViewModel
-import com.myapps.networkmonitor.ui.Routes
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -272,7 +272,7 @@ class StartupResilienceTests {
 
     @Test
     fun `Scenario 11 - WebView portal route is declared inside NavHost and Analytics export works via FileProvider`() {
-        assertTrue(Routes.ISP_WEB_LOGIN in Routes.allRoutes)
+        assertTrue("isp_web_login" in ALL_APP_ROUTES)
 
         val cwd = File(System.getProperty("user.dir") ?: ".")
         val navAppFile = listOf(
