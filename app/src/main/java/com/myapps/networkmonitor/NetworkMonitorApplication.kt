@@ -6,7 +6,7 @@ import android.app.NotificationManager
 import android.os.Build
 import androidx.hilt.work.HiltWorkerFactory
 import androidx.work.Configuration
-import androidx.work.ExistingPeriodicPolicy
+import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.myapps.networkmonitor.core.analytics.DatabasePruneWorker
@@ -61,14 +61,14 @@ class NetworkMonitorApplication : Application(), Configuration.Provider {
             val pruneReq = PeriodicWorkRequestBuilder<DatabasePruneWorker>(24, TimeUnit.HOURS).build()
             wm.enqueueUniquePeriodicWork(
                 DatabasePruneWorker.WORK_NAME,
-                ExistingPeriodicPolicy.KEEP,
+                ExistingPeriodicWorkPolicy.KEEP,
                 pruneReq,
             )
             if (BuildConfig.SELF_UPDATE_ENABLED) {
                 val updateReq = PeriodicWorkRequestBuilder<UpdateCheckWorker>(24, TimeUnit.HOURS).build()
                 wm.enqueueUniquePeriodicWork(
                     UpdateCheckWorker.WORK_NAME,
-                    ExistingPeriodicPolicy.KEEP,
+                    ExistingPeriodicWorkPolicy.KEEP,
                     updateReq,
                 )
             }

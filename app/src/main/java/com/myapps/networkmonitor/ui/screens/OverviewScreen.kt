@@ -65,7 +65,7 @@ fun OverviewScreen(
             }
         }
 
-        if (state.visualAlertState.bannerTitle != null) {
+        state.visualAlertState.bannerTitle?.let { bannerTitle ->
             item {
                 val bg = when (state.visualAlertState.statusTint) {
                     StatusTint.RED -> CrimsonAlert.copy(alpha = 0.2f)
@@ -74,7 +74,7 @@ fun OverviewScreen(
                 }
                 Card(colors = CardDefaults.cardColors(containerColor = bg)) {
                     Column(Modifier.padding(14.dp)) {
-                        Text(state.visualAlertState.bannerTitle, fontWeight = FontWeight.Bold)
+                        Text(bannerTitle, fontWeight = FontWeight.Bold)
                         state.visualAlertState.bannerBody?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                     }
                 }

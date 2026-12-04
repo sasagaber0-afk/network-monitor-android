@@ -74,13 +74,14 @@ fun IspWebLoginScreen(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
                     WebView(ctx).apply {
-                        webViewRef = this
+                        val wv = this
+                        webViewRef = wv
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                         CookieManager.getInstance().apply {
                             setAcceptCookie(true)
-                            setAcceptThirdPartyCookies(this@apply, true)
+                            setAcceptThirdPartyCookies(wv, true)
                         }
                         addJavascriptInterface(
                             AndroidIspWebBridge(onCapturedEvent),

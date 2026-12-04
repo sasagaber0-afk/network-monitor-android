@@ -219,13 +219,14 @@ class NetworkMonitorService : Service() {
             val lat = diagnosticsEngine.probeLatency(route?.gatewayIp, route?.physicalNetwork)
             runtimeHub.updateState { it.copy(latencyStats = lat) }
         }
-        if (nowSec - lastUpnpPollEpochSec >= 15L && route?.gatewayIp != null) {
+        val routeGatewayIp = route?.gatewayIp
+        if (nowSec - lastUpnpPollEpochSec >= 15L && routeGatewayIp != null) {
             lastUpnpPollEpochSec = nowSec
-            upnpProbe.probeGateway(route.gatewayIp)
+            upnpProbe.probeGateway(routeGatewayIp)
         }
-        if (nowSec - lastRouterPollEpochSec >= 10L && route?.gatewayIp != null && route.transportType == com.myapps.networkmonitor.core.model.NetworkTransportType.WIFI) {
+        if (nowSec - lastRouterPollEpochSec >= 10L && routeGatewayIp != null && route?.transportType == com.myapps.networkmonitor.core.model.NetworkTransportType.WIFI) {
             lastRouterPollEpochSec = nowSec
-            val rSnap = hiLinkClient.fetchTelemetry(route.gatewayIp, wifiNetwork = route.physicalNetwork)
+            val rSnap = hiLinkClient.fetchTelemetry(routeGatewayIp, wifiNetwork = route.physicalNetwork)
             if (rSnap != null) runtimeHub.updateState { it.copy(routerSnapshot = rSnap) }
         }
 
@@ -317,7 +318,7 @@ class NetworkMonitorService : Service() {
             )
         }.getOrNull() ?: return
 
-        if (poll.commands.isEmpty() && poll.nextOffset == cfg.telegramLastUpdateId) return
+        if (poll.commands.isEmpty() && poll.nextUpdateId == cfg.telegramLastUpdateId) return
 
         var updated = initialState
         for (cmd in poll.commands) {
@@ -350,7 +351,7 @@ class NetworkMonitorService : Service() {
                 }
             }
         }
-        updated = updated.copy(companionConfig = updated.companionConfig.copy(telegramLastUpdateId = poll.nextOffset))
+        updated = updated.copy(companionConfig = updated.companionConfig.copy(telegramLastUpdateId = poll.nextUpdateId))
         runtimeHub.persistVodafoneState(updated)
     }
 

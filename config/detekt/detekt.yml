@@ -41,3 +41,7 @@ exceptions:
     active: false
   SwallowedException:
     active: false
+
+naming:
+  FunctionNaming:
+    ignoreAnnotated: ['Composable']

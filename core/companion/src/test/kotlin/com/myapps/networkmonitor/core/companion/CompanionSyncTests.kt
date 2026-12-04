@@ -104,7 +104,7 @@ class CompanionSyncTests {
                 metadata = TelecomAccountMetadata(
                     msisdn = "01012345678",
                     balanceAmount = 64.5,
-                    capturedRequests = listOf(TelecomCapturedRequest("usage", "curl 'https://web.vodafone.com.eg/services/dxl/usage'")),
+                    capturedRequests = listOf(TelecomCapturedRequest("usage", "curl 'https://web.vodafone.com.eg/services/dxl/usage'", 1_700_000_000L)),
                 ),
             )
             val baseUrl = server.url("/").toString()

@@ -63,9 +63,10 @@ fun VodafoneScreen(
                     val dataRem = (state.vodafoneEffectiveDataBytes ?: meta.remainingDataBytes)?.let { SpeedFormatter.formatDataVolume(it) } ?: "—"
                     val dataTot = meta.totalDataBytes?.let { SpeedFormatter.formatDataVolume(it) } ?: "—"
                     Text("Balance: $bal • Data: $dataRem / $dataTot", fontWeight = FontWeight.Bold)
-                    if (meta.totalDataBytes != null && meta.totalDataBytes > 0L) {
+                    val totalData = meta.totalDataBytes
+                    if (totalData != null && totalData > 0L) {
                         val rem = (state.vodafoneEffectiveDataBytes ?: meta.remainingDataBytes ?: 0L).toFloat()
-                        LinearProgressIndicator(progress = { (rem / meta.totalDataBytes.toFloat()).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+                        LinearProgressIndicator(progress = { (rem / totalData.toFloat()).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
                     }
                     meta.vfOnlyMinutesRemaining?.let { Text("Vodafone-Only Minutes: ${it.toInt()} / ${meta.vfOnlyMinutesTotal?.toInt() ?: "—"}") }
                     meta.allNetMinutesRemaining?.let { Text("All-Network Flex/Units: ${it.toInt()} / ${meta.allNetMinutesTotal?.toInt() ?: "—"}") }
