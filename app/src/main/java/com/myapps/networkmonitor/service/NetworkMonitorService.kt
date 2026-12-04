@@ -228,7 +228,7 @@ class NetworkMonitorService : Service() {
             )?.takeIf { it.fingerprintId == rawIdentity.fingerprintId } ?: rawIdentity.copy(
                 isHotspot = persistedBefore.userOverrideHotspot ?: rawIdentity.isHotspot,
                 confidence = if (persistedBefore.userOverrideHotspot != null) {
-                    HotspotConfidence.MANUAL_OVERRIDE
+                    HotspotConfidence.USER_OVERRIDDEN
                 } else {
                     rawIdentity.confidence
                 },

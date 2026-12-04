@@ -327,7 +327,7 @@ class StartupResilienceTests {
                 transportType = NetworkTransportType.WIFI,
                 ssid = "HomeWiFi",
                 isHotspot = false,
-                confidence = HotspotConfidence.NONE,
+                confidence = HotspotConfidence.UNMETERED,
                 score = 0,
             )
             runBlocking { svc.repository.ensureNetwork(seed) }
@@ -339,7 +339,7 @@ class StartupResilienceTests {
             assertNotNull(overriddenHotspot)
             assertTrue(overriddenHotspot!!.isHotspot)
             assertEquals(true, overriddenHotspot.userOverrideHotspot)
-            assertEquals(HotspotConfidence.MANUAL_OVERRIDE, overriddenHotspot.confidence)
+            assertEquals(HotspotConfidence.USER_OVERRIDDEN, overriddenHotspot.confidence)
             assertEquals(true, runBlocking { svc.repository.db.networkDao().getById("test-fp-wlan0")?.userOverrideHotspot })
 
             idleUntilCompleted(vm.setHotspotOverride("test-fp-wlan0", false))

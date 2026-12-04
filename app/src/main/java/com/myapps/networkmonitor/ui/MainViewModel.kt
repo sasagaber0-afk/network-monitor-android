@@ -100,7 +100,7 @@ class MainViewModel @Inject constructor(
                 userFriendlyName = cur.userFriendlyName,
             )?.takeIf { it.fingerprintId == networkId } ?: active.copy(
                 isHotspot = overrideHotspot ?: active.isHotspot,
-                confidence = if (overrideHotspot != null) HotspotConfidence.MANUAL_OVERRIDE else active.confidence,
+                confidence = if (overrideHotspot != null) HotspotConfidence.USER_OVERRIDDEN else active.confidence,
                 userOverrideHotspot = overrideHotspot,
             )
             runtimeHub.updateState { it.copy(activeNetwork = updatedIdentity) }
