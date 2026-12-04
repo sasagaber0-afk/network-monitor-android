@@ -2,7 +2,7 @@
 
 **Last Updated:** 2026-12-04  
 **Repository:** `https://github.com/sasagaber0-afk/network-monitor-android`  
-**Current Execution Wave:** **Release `v1.0.5` — Interactive Bilingual User Guide (`Routes.USER_GUIDE`)**  
+**Current Execution Wave:** **Release `v1.0.5` Published & Installed on Samsung `SM-T505N` (Interactive Bilingual User Guide)**  
 **Current Release Version:** `v1.0.5` (`versionCode = 1000500`; `v1.0.0`–`v1.0.4` remain preserved)
 
 ---
