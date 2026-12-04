@@ -321,7 +321,18 @@ class StartupResilienceTests {
             .startCommand(0, 0)
         val activity = activityController.get()
         val svc = serviceController.get()
+        var serviceDestroyed = false
         try {
+            // Wait for initial service tick to settle, then stop service loop before injecting mock network seed
+            // so Robolectric's disconnected ConnectivityManager does not overwrite manual test seed.
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (svc.runtimeHub.uiState.value.speedHistory.isEmpty() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20)
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+            }
+            serviceController.destroy()
+            serviceDestroyed = true
+
             val seed = NetworkIdentity(
                 fingerprintId = "test-fp-wlan0",
                 interfaceName = "wlan0",
@@ -355,7 +366,7 @@ class StartupResilienceTests {
             idleUntilCompleted(vm.removeCustomBlockedDomain("qa-test.example"))
             assertTrue(vm.uiState.value.vodafoneState.gatewayConfig.customBlockedDomains.isEmpty())
         } finally {
-            serviceController.destroy()
+            if (!serviceDestroyed) serviceController.destroy()
             activityController.pause().stop().destroy()
         }
     }

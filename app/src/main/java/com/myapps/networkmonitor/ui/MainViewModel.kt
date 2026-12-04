@@ -52,6 +52,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import java.io.File
 import java.time.Instant
@@ -78,6 +79,13 @@ class MainViewModel @Inject constructor(
     val isSelfUpdateSupported: Boolean get() = appUpdater.isSelfUpdateSupported && BuildConfig.SELF_UPDATE_ENABLED
 
     init {
+        viewModelScope.launch {
+            preferencesStore.preferencesFlow
+                .catch { err -> Log.w("MainViewModel", "Preferences flow warning: ${err.javaClass.simpleName}") }
+                .collect { prefs ->
+                    runtimeHub.updateState { it.copy(preferences = prefs) }
+                }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { runtimeHub.ensureLoaded() }.onFailure { err ->
                 Log.w("MainViewModel", "Initial UI hydration warning: ${err.javaClass.simpleName}")
@@ -706,11 +714,21 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    fun setSpeedDisplayUnit(unit: SpeedDisplayUnit) = viewModelScope.launch { preferencesStore.setSpeedDisplayUnit(unit) }
-    fun setTickerStyle(style: TickerDisplayStyle) = viewModelScope.launch { preferencesStore.setTickerStyle(style) }
-    fun setContentMode(mode: MenuBarContentMode) = viewModelScope.launch { preferencesStore.setContentMode(mode) }
+    fun setSpeedDisplayUnit(unit: SpeedDisplayUnit) = viewModelScope.launch {
+        preferencesStore.setSpeedDisplayUnit(unit)
+        runtimeHub.updateState { it.copy(preferences = it.preferences.copy(speedDisplayUnit = unit)) }
+    }
+    fun setTickerStyle(style: TickerDisplayStyle) = viewModelScope.launch {
+        preferencesStore.setTickerStyle(style)
+        runtimeHub.updateState { it.copy(preferences = it.preferences.copy(tickerStyle = style)) }
+    }
+    fun setContentMode(mode: MenuBarContentMode) = viewModelScope.launch {
+        preferencesStore.setContentMode(mode)
+        runtimeHub.updateState { it.copy(preferences = it.preferences.copy(contentMode = mode)) }
+    }
     fun setLanguage(lang: String) = viewModelScope.launch {
         preferencesStore.setAppLanguage(lang)
+        runtimeHub.updateState { it.copy(preferences = it.preferences.copy(appLanguage = lang)) }
         if (Build.VERSION.SDK_INT >= 33) {
             runCatching {
                 val lm = context.getSystemService(LocaleManager::class.java)
@@ -722,10 +740,22 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    fun setLaunchAtBoot(enabled: Boolean) = viewModelScope.launch { preferencesStore.setLaunchAtBoot(enabled) }
-    fun setThemeMode(mode: String) = viewModelScope.launch { preferencesStore.setThemeMode(mode) }
-    fun setColorPalette(palette: String) = viewModelScope.launch { preferencesStore.setColorPalette(palette) }
-    fun setAmoledBlack(enabled: Boolean) = viewModelScope.launch { preferencesStore.setAmoledBlack(enabled) }
+    fun setLaunchAtBoot(enabled: Boolean) = viewModelScope.launch {
+        preferencesStore.setLaunchAtBoot(enabled)
+        runtimeHub.updateState { it.copy(preferences = it.preferences.copy(launchAtBootEnabled = enabled)) }
+    }
+    fun setThemeMode(mode: String) = viewModelScope.launch {
+        preferencesStore.setThemeMode(mode)
+        runtimeHub.updateState { it.copy(preferences = it.preferences.copy(themeMode = mode)) }
+    }
+    fun setColorPalette(palette: String) = viewModelScope.launch {
+        preferencesStore.setColorPalette(palette)
+        runtimeHub.updateState { it.copy(preferences = it.preferences.copy(colorPalette = palette)) }
+    }
+    fun setAmoledBlack(enabled: Boolean) = viewModelScope.launch {
+        preferencesStore.setAmoledBlack(enabled)
+        runtimeHub.updateState { it.copy(preferences = it.preferences.copy(amoledBlack = enabled)) }
+    }
 
     fun checkForUpdate(forceRefresh: Boolean = true) = viewModelScope.launch {
         val res = appUpdater.checkForUpdate(forceRefresh)
