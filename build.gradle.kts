@@ -19,4 +19,12 @@ subprojects {
         config.setFrom(files("${rootProject.projectDir}/config/detekt/detekt.yml"))
         parallel = true
     }
+
+    tasks.withType<Test>().configureEach {
+        systemProperty(
+            "robolectric.dependency.repo.url",
+            "https://maven-central.storage-download.googleapis.com/maven2",
+        )
+        systemProperty("robolectric.dependency.repo.id", "google-maven-central")
+    }
 }
