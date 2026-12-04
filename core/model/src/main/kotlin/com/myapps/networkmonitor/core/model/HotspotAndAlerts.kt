@@ -69,9 +69,8 @@ class HotspotClassifier {
             reasons += "Tier 3: Canonical Android Hotspot subnet (192.168.43.x / 192.168.225.x)"
         }
         val cleanSsid = snapshot.ssid?.lowercase(Locale.US) ?: ""
-        if (cleanSsid.contains("iphone") || cleanSsid.contains("hotspot") ||
-            cleanSsid.contains("galaxy") || cleanSsid.contains("pixel")
-        ) {
+        val hotspotKeywords = listOf("iphone", "hotspot", "galaxy", "pixel")
+        if (hotspotKeywords.any { cleanSsid.contains(it) }) {
             score += 25
             reasons += "Tier 3: SSID matches hotspot keyword (${snapshot.ssid})"
         }

@@ -379,9 +379,10 @@ object VodafoneGuardEvaluator {
         if (config.giftExpiryAlertsEnabled) {
             val dayStamp = localDateKey(nowEpochSec, zoneId)
             val seen = nextTracker.alertedExpiringGiftKeys.filter { it.endsWith("|$dayStamp") }.toMutableSet()
-            for (gift in metadata.gifts) {
-                if (gift.remainingValue <= 0.0) continue
-                if (!isExpiringToday(gift.expiryText, nowEpochSec, zoneId)) continue
+            val expiringTodayGifts = metadata.gifts.filter {
+                it.remainingValue > 0.0 && isExpiringToday(it.expiryText, nowEpochSec, zoneId)
+            }
+            for (gift in expiringTodayGifts) {
                 val key = "${gift.title}|$dayStamp"
                 if (!seen.add(key)) continue
                 val valStr = if (gift.remainingValue == gift.remainingValue.roundToLong().toDouble()) {
@@ -420,14 +421,13 @@ object VodafoneGuardEvaluator {
         val zdt = Instant.ofEpochSecond(nowEpochSec).atZone(zoneId)
         val isoToday = zdt.toLocalDate().toString()
         if (lower.contains(isoToday)) return true
-        if (lower.contains("today") || lower.contains("اليوم") ||
-            lower.contains("expires in 0") || lower.contains("0 day") || lower.contains("0 يوم")
-        ) {
+        val todayMarkers = listOf("today", "اليوم", "expires in 0", "0 day", "0 يوم")
+        if (todayMarkers.any { lower.contains(it) }) {
             return true
         }
-        if ((lower.contains("hour") || lower.contains("hr") || lower.contains("ساعة") || lower.contains("دقيقة")) &&
-            !lower.contains("day") && !lower.contains("أيام")
-        ) {
+        val hasSubDayUnit = listOf("hour", "hr", "ساعة", "دقيقة").any { lower.contains(it) }
+        val hasDayUnit = lower.contains("day") || lower.contains("أيام")
+        if (hasSubDayUnit && !hasDayUnit) {
             return true
         }
         val dmySlash = zdt.format(DateTimeFormatter.ofPattern("dd/MM/yyyy", Locale.US))

@@ -95,7 +95,7 @@ object PrivateIpGuard {
 
     fun isLoopbackAddress(host: String): Boolean {
         val clean = host.trim().lowercase(Locale.US).removePrefix("[").removeSuffix("]")
-        if (clean == "localhost" || clean == "::1" || clean == "::" || clean == "0.0.0.0") return true
+        if (clean in setOf("localhost", "::1", "::", "0.0.0.0")) return true
         val v4 = SubnetCalculator.parseIPv4(clean) ?: return false
         return ((v4 ushr 24) and 0xFFL) == 127L
     }
@@ -200,7 +200,9 @@ class TrafficRateCalculator {
         val prevOut = lastBytesOut
         val prevNs = lastTimestampNanos
 
-        if (activeInterface != counters.interfaceName || prevIn == null || prevOut == null || prevNs == null) {
+        val sameInterface = activeInterface == counters.interfaceName
+        val hasBaseline = prevIn != null && prevOut != null && prevNs != null
+        if (!sameInterface || !hasBaseline) {
             activeInterface = counters.interfaceName
             lastBytesIn = counters.bytesIn
             lastBytesOut = counters.bytesOut

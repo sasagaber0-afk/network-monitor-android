@@ -132,7 +132,7 @@ class DatabaseAndAccumulatorTests {
             volumeThresholdBytes = 1_000L,
             onEnsureNetwork = { repo.ensureNetwork(it) },
             onFlushBuckets = {
-                if (shouldFail) throw IllegalStateException("Simulated SQLite busy")
+                if (shouldFail) error("Simulated SQLite busy")
                 flushed.addAll(it)
             },
             onLoadLifetimeBytes = { 0L to 0L },

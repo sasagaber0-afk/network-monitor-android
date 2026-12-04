@@ -13,6 +13,8 @@ complexity:
     active: false
   NestedBlockDepth:
     threshold: 6
+  ComplexCondition:
+    threshold: 6
 
 style:
   MaxLineLength:
@@ -27,6 +29,8 @@ style:
     active: true
   ForbiddenComment:
     active: false
+  LoopWithTooManyJumpStatements:
+    maxJumpCount: 2
 
 exceptions:
   TooGenericExceptionCaught:
