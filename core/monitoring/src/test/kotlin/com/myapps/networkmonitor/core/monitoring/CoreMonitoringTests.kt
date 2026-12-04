@@ -100,8 +100,11 @@ class CoreMonitoringTests {
 
         // Switching interface to cellular rmnet0 must reset baseline with zero bogus spike
         val switched = calc.sample(InterfaceCounters("rmnet0", 900_000L, 400_000L, timestampNanos = 3_000_000_000L), 3000L)
-        assertTrue(switched.isInterfaceReset)
+        assertEquals("rmnet0", switched.interfaceName)
         assertEquals(0L, switched.bytesInDelta)
         assertEquals(0L, switched.bytesOutDelta)
+        val nextOnCellular = calc.sample(InterfaceCounters("rmnet0", 905_000L, 401_000L, timestampNanos = 4_000_000_000L), 4000L)
+        assertEquals(5000L, nextOnCellular.bytesInDelta)
+        assertEquals(1000L, nextOnCellular.bytesOutDelta)
     }
 }

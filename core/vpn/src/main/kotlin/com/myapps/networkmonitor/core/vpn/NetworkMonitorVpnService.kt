@@ -440,62 +440,92 @@ class NetworkMonitorVpnService : VpnService() {
                 while (serviceScope.isActive) {
                     val len = runCatching { input.read(packet) }.getOrDefault(-1)
                     if (len < 0) break
-                    if (len == 0) continue
-
-                    val parsed = PacketInspector.parseIpPacket(packet, len) ?: continue
-                    val uid = resolveOwnerUid(cm, parsed)
-                    val pkg = uid?.let { controller.resolvePackageForUid(it) }
-                    val snap = controller.snapshot.value
-
-                    if (snap.mode == VodafoneGatewayMode.KILL_SWITCH) {
-                        // Fail-closed: drop all non-whitelisted traffic without echoing back into TUN
-                        val hostHint = if (parsed.dstPort == 53 && parsed.protocol == ParsedIpPacket.PROTO_UDP) {
-                            PacketInspector.extractDnsQueryDomain(packet, parsed.payloadOffset, parsed.payloadLength)
-                        } else {
-                            null
-                        }
-                        if (hostHint != null && VodafoneGuardPolicyEngine.isWhitelistedHost(hostHint)) {
-                            forwardDnsPacket(packet, parsed, hostHint, uid, output)
-                        } else {
-                            controller.recordDomainTraffic(hostHint ?: (pkg ?: "uid:${uid ?: -1}"), len.toLong(), blocked = true)
-                        }
-                        continue
-                    }
-
-                    // MONITOR / DATA_SAVER DNS-intercept path
-                    if (parsed.ipVersion == 4 && parsed.protocol == ParsedIpPacket.PROTO_UDP && parsed.dstPort == 53) {
-                        val domain = PacketInspector.extractDnsQueryDomain(packet, parsed.payloadOffset, parsed.payloadLength)
-                        val decision = VodafoneGuardPolicyEngine.evaluatePacketPolicy(
-                            uid = uid,
-                            packageName = pkg,
-                            rulesByApp = controller.rulesByPackage,
-                            mode = snap.mode,
-                            hostHeaderOrSni = domain,
-                            dstPort = 53,
-                            customBlockedDomains = snap.customBlockedDomains,
-                            packetBytes = len,
-                            shaper = controller.shaper,
-                        )
-                        if (!decision.allowed) {
-                            controller.recordDomainTraffic(domain ?: (pkg ?: "blocked-dns"), len.toLong(), blocked = true)
-                            val nxDns = PacketInspector.buildDnsNxDomainResponse(packet, parsed.payloadOffset, parsed.payloadLength)
-                            val srcPort = parsed.srcPort
-                            if (nxDns != null && srcPort != null && parsed.srcAddress is Inet4Address && parsed.dstAddress is Inet4Address) {
-                                val replyPkt = PacketInspector.buildIpv4UdpPacket(
-                                    srcIp = parsed.dstAddress.address,
-                                    dstIp = parsed.srcAddress.address,
-                                    srcPort = 53,
-                                    dstPort = srcPort,
-                                    udpPayload = nxDns,
-                                )
-                                runCatching { output.write(replyPkt) }
-                            }
-                        } else {
-                            forwardDnsPacket(packet, parsed, domain ?: "dns", uid, output)
-                        }
+                    if (len > 0) {
+                        processTunPacket(packet, len, cm, output)
                     }
                 }
             }
+        }
+    }
+
+    private fun processTunPacket(
+        packet: ByteArray,
+        len: Int,
+        cm: ConnectivityManager,
+        output: FileOutputStream,
+    ) {
+        val parsed = PacketInspector.parseIpPacket(packet, len) ?: return
+        val uid = resolveOwnerUid(cm, parsed)
+        val pkg = uid?.let { controller.resolvePackageForUid(it) }
+        val snap = controller.snapshot.value
+
+        if (snap.mode == VodafoneGatewayMode.KILL_SWITCH) {
+            handleKillSwitchPacket(packet, len, parsed, pkg, uid, output)
+            return
+        }
+
+        if (parsed.ipVersion == 4 && parsed.protocol == ParsedIpPacket.PROTO_UDP && parsed.dstPort == 53) {
+            handleDnsInterceptPacket(packet, len, parsed, pkg, uid, snap, output)
+        }
+    }
+
+    private fun handleKillSwitchPacket(
+        packet: ByteArray,
+        len: Int,
+        parsed: ParsedIpPacket,
+        pkg: String?,
+        uid: Int?,
+        output: FileOutputStream,
+    ) {
+        val hostHint = if (parsed.dstPort == 53 && parsed.protocol == ParsedIpPacket.PROTO_UDP) {
+            PacketInspector.extractDnsQueryDomain(packet, parsed.payloadOffset, parsed.payloadLength)
+        } else {
+            null
+        }
+        if (hostHint != null && VodafoneGuardPolicyEngine.isWhitelistedHost(hostHint)) {
+            forwardDnsPacket(packet, parsed, hostHint, uid, output)
+        } else {
+            controller.recordDomainTraffic(hostHint ?: (pkg ?: "uid:${uid ?: -1}"), len.toLong(), blocked = true)
+        }
+    }
+
+    private fun handleDnsInterceptPacket(
+        packet: ByteArray,
+        len: Int,
+        parsed: ParsedIpPacket,
+        pkg: String?,
+        uid: Int?,
+        snap: VpnGuardSnapshot,
+        output: FileOutputStream,
+    ) {
+        val domain = PacketInspector.extractDnsQueryDomain(packet, parsed.payloadOffset, parsed.payloadLength)
+        val decision = VodafoneGuardPolicyEngine.evaluatePacketPolicy(
+            uid = uid,
+            packageName = pkg,
+            rulesByApp = controller.rulesByPackage,
+            mode = snap.mode,
+            hostHeaderOrSni = domain,
+            dstPort = 53,
+            customBlockedDomains = snap.customBlockedDomains,
+            packetBytes = len,
+            shaper = controller.shaper,
+        )
+        if (!decision.allowed) {
+            controller.recordDomainTraffic(domain ?: (pkg ?: "blocked-dns"), len.toLong(), blocked = true)
+            val nxDns = PacketInspector.buildDnsNxDomainResponse(packet, parsed.payloadOffset, parsed.payloadLength)
+            val srcPort = parsed.srcPort
+            if (nxDns != null && srcPort != null && parsed.srcAddress is Inet4Address && parsed.dstAddress is Inet4Address) {
+                val replyPkt = PacketInspector.buildIpv4UdpPacket(
+                    srcIp = parsed.dstAddress.address,
+                    dstIp = parsed.srcAddress.address,
+                    srcPort = 53,
+                    dstPort = srcPort,
+                    udpPayload = nxDns,
+                )
+                runCatching { output.write(replyPkt) }
+            }
+        } else {
+            forwardDnsPacket(packet, parsed, domain ?: "dns", uid, output)
         }
     }
 

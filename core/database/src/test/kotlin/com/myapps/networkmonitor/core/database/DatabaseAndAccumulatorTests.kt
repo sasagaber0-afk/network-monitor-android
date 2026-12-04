@@ -13,6 +13,8 @@ import com.myapps.networkmonitor.core.model.VodafoneAccountState
 import com.myapps.networkmonitor.core.model.VodafoneCompanionConfig
 import com.myapps.networkmonitor.core.model.VodafoneOAuthSession
 import com.myapps.networkmonitor.core.security.InMemorySecretVault
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -175,7 +177,7 @@ class DatabaseAndAccumulatorTests {
             volumeThresholdBytes = 10_000_000L,
             onEnsureNetwork = { repo.ensureNetwork(it) },
             onFlushBuckets = { buckets ->
-                kotlinx.coroutines.delay(50)
+                delay(50)
                 flushedTotals += buckets.sumOf { it.bytesIn + it.bytesOut }
             },
             onLoadLifetimeBytes = { 0L to 0L },
@@ -184,8 +186,8 @@ class DatabaseAndAccumulatorTests {
         acc.setActiveNetwork(net)
         acc.record(TrafficTick("wlan0", 5000L, 1000L, 5000.0, 1000.0, false, 1_700_000_000_000L))
 
-        val j1 = kotlinx.coroutines.async { acc.flush(FlushTrigger.TIMER) }
-        val j2 = kotlinx.coroutines.async { acc.flush(FlushTrigger.MANUAL) }
+        val j1 = async { acc.flush(FlushTrigger.TIMER) }
+        val j2 = async { acc.flush(FlushTrigger.MANUAL) }
         j1.await()
         j2.await()
 
