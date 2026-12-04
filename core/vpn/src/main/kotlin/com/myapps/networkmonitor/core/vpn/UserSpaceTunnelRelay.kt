@@ -287,15 +287,18 @@ object UpstreamDnsDiscoverer {
         val out = ArrayList<InetAddress>()
         runCatching {
             val cm = context.getSystemService(ConnectivityManager::class.java) ?: return@runCatching
-            for (network in cm.allNetworks) {
-                val caps = cm.getNetworkCapabilities(network) ?: continue
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
-                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-                val lp = cm.getLinkProperties(network) ?: continue
-                for (dns in lp.dnsServers) {
-                    if (dns is Inet4Address && out.none { it == dns }) out.add(dns)
+            cm.allNetworks
+                .asSequence()
+                .filter { net ->
+                    val caps = cm.getNetworkCapabilities(net)
+                    caps != null &&
+                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 }
-            }
+                .mapNotNull { cm.getLinkProperties(it) }
+                .flatMap { it.dnsServers.asSequence() }
+                .filterIsInstance<Inet4Address>()
+                .forEach { dns -> if (out.none { it == dns }) out.add(dns) }
         }
         if (out.isEmpty()) {
             runCatching {
@@ -598,20 +601,25 @@ class UserSpaceTunnelRelay(
     private fun parseClientMss(b: ByteArray, start: Int, end: Int): Int {
         var o = start
         var mss = 536
-        while (o < end) {
+        var keepReading = true
+        while (keepReading && o < end) {
             val kind = b[o].toInt() and 0xFF
-            if (kind == 0) break
-            if (kind == 1) {
-                o++
-                continue
+            when {
+                kind == 0 -> keepReading = false
+                kind == 1 -> o++
+                o + 1 >= end -> keepReading = false
+                else -> {
+                    val len = b[o + 1].toInt() and 0xFF
+                    if (len < 2) {
+                        keepReading = false
+                    } else {
+                        if (kind == 2 && len == 4 && o + 3 < end) {
+                            mss = minOf(MY_MSS, Ipv4PacketCodec.u16(b, o + 2)).coerceAtLeast(88)
+                        }
+                        o += len
+                    }
+                }
             }
-            if (o + 1 >= end) break
-            val len = b[o + 1].toInt() and 0xFF
-            if (len < 2) break
-            if (kind == 2 && len == 4 && o + 3 < end) {
-                mss = minOf(MY_MSS, Ipv4PacketCodec.u16(b, o + 2)).coerceAtLeast(88)
-            }
-            o += len
         }
         return mss
     }

@@ -72,33 +72,53 @@ class AppQuotaEvaluator(
         val events = ArrayList<AppQuotaTriggeredEvent>()
 
         for (rule in quotaRules) {
-            if (rule.quotaHotspotOnly && !isHotspotActive) continue
-            val quotaBytes = rule.quotaBytes ?: continue
-            val isMonthly = rule.quotaPeriod.equals("monthly", ignoreCase = true)
-            val key = periodKey(isMonthly)
-            val usageMap = uidUsageByPeriod.getOrPut(key) {
-                queryUidBytes(periodStartMs(isMonthly), nowMs, mobileOnly = isCellularActive || rule.quotaHotspotOnly)
-            }
-            val uid = resolveUid(rule.appId) ?: continue
-            val usedBytes = usageMap[uid] ?: 0L
-            val level = when {
-                usedBytes >= quotaBytes -> 2
-                usedBytes >= (quotaBytes * 0.8).toLong() -> 1
-                else -> 0
-            }
-            snapshots += AppQuotaStatusSnapshot(rule = rule, usedBytes = usedBytes, isOverQuota = level == 2)
-
-            val prev = notifiedLevels[rule.appId]
-            val prevLevel = if (prev?.first == key) prev.second else 0
-            if (level > prevLevel) {
-                events += AppQuotaTriggeredEvent(rule = rule, usedBytes = usedBytes, isLimitReached = level == 2)
-                if (level == 2 && rule.quotaAction == AppQuotaAction.QUIT) {
-                    runCatching { activityManager?.killBackgroundProcesses(rule.appId) }
-                }
-            }
-            notifiedLevels[rule.appId] = key to level
+            evaluateSingleRule(
+                rule = rule,
+                isHotspotActive = isHotspotActive,
+                isCellularActive = isCellularActive,
+                nowMs = nowMs,
+                uidUsageByPeriod = uidUsageByPeriod,
+                snapshots = snapshots,
+                events = events,
+            )
         }
         return snapshots to events
+    }
+
+    private fun evaluateSingleRule(
+        rule: AppRuleRecord,
+        isHotspotActive: Boolean,
+        isCellularActive: Boolean,
+        nowMs: Long,
+        uidUsageByPeriod: HashMap<String, Map<Int, Long>>,
+        snapshots: MutableList<AppQuotaStatusSnapshot>,
+        events: MutableList<AppQuotaTriggeredEvent>,
+    ) {
+        if (rule.quotaHotspotOnly && !isHotspotActive) return
+        val quotaBytes = rule.quotaBytes ?: return
+        val isMonthly = rule.quotaPeriod.equals("monthly", ignoreCase = true)
+        val key = periodKey(isMonthly)
+        val usageMap = uidUsageByPeriod.getOrPut(key) {
+            queryUidBytes(periodStartMs(isMonthly), nowMs, mobileOnly = isCellularActive || rule.quotaHotspotOnly)
+        }
+        val uid = resolveUid(rule.appId) ?: return
+        val usedBytes = usageMap[uid] ?: 0L
+        val level = when {
+            usedBytes >= quotaBytes -> 2
+            usedBytes >= (quotaBytes * 0.8).toLong() -> 1
+            else -> 0
+        }
+        snapshots += AppQuotaStatusSnapshot(rule = rule, usedBytes = usedBytes, isOverQuota = level == 2)
+
+        val prev = notifiedLevels[rule.appId]
+        val prevLevel = if (prev?.first == key) prev.second else 0
+        if (level > prevLevel) {
+            events += AppQuotaTriggeredEvent(rule = rule, usedBytes = usedBytes, isLimitReached = level == 2)
+            if (level == 2 && rule.quotaAction == AppQuotaAction.QUIT) {
+                runCatching { activityManager?.killBackgroundProcesses(rule.appId) }
+            }
+        }
+        notifiedLevels[rule.appId] = key to level
     }
 
     private fun periodStartMs(monthly: Boolean): Long {

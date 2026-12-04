@@ -428,6 +428,7 @@ fun RouterDevicePolicyEntity.toModel(): RouterDevicePolicyRecord = RouterDeviceP
     autoBlockedReason = autoBlockedReason,
 )
 
+fun NetworkEntity.toIdentity(): NetworkIdentity {
     val transport = NetworkTransportType.entries.firstOrNull { it.wireValue == transportType } ?: NetworkTransportType.OTHER
     val base = NetworkIdentity(
         fingerprintId = id,
