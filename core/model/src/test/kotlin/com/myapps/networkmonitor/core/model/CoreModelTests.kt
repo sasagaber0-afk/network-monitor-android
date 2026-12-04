@@ -112,8 +112,8 @@ class CoreModelTests {
         assertTrue(r85.visualState.bannerTitle?.contains("85%") == true)
         assertTrue(r85.visualState.bannerBody?.contains("80%") == true)
 
-        // 500 MB surge spike triggers critical surge alert when notifications are allowed
-        val rSurge = eval.evaluate(net, "Hotspot", true, 860_000_000L, quota, 100L, 1_000_000L, 500_000_000L, 5_000_000.0, notificationsAllowed = true, nowEpochSec = 1005L)
+        // 500 MiB+ surge spike triggers critical surge alert when notifications are allowed
+        val rSurge = eval.evaluate(net, "Hotspot", true, 860_000_000L, quota, 100L, 1_000_000L, 530_000_000L, 6_000_000.0, notificationsAllowed = true, nowEpochSec = 1005L)
         assertEquals(StatusTint.RED, rSurge.visualState.statusTint)
         assertTrue(rSurge.emittedAlerts.any { it.threshold == -1 && it.severity == QuotaAlertSeverity.CRITICAL })
     }

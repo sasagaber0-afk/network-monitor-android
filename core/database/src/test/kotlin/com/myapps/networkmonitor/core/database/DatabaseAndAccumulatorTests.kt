@@ -66,7 +66,8 @@ class DatabaseAndAccumulatorTests {
 
         db.networkDao().deleteById("net_abc")
 
-        assertEquals(0L, db.usageHourlyDao().sumSince("net_abc", 0L).total)
+        val sumAfterDelete = db.usageHourlyDao().sumSince("net_abc", 0L)
+        assertEquals(0L, sumAfterDelete.totalIn + sumAfterDelete.totalOut)
         assertTrue(db.appUsageHourlyDao().queryAppBreakdown(0L, "net_abc").isEmpty())
         assertTrue(db.routerPolicyDao().getPolicies("net_abc").isEmpty())
     }

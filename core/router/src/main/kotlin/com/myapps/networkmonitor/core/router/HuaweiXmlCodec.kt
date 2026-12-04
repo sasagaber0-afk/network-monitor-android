@@ -442,11 +442,11 @@ object HuaweiXmlCodec {
         staticLeases: List<RouterStaticDhcpLease> = emptyList(),
     ): List<RouterConnectedDevice> {
         val byMac = LinkedHashMap<String, RouterConnectedDevice>()
-        val normalizedBlocked = blockedMacs.map { MacAddressUtils.normalizeMac(it) }.toSet()
-        val staticMacs = staticLeases.map { MacAddressUtils.normalizeMac(it.macAddress) }.toSet()
+        val normalizedBlocked = blockedMacs.map { MacAddressUtils.normalizeMac(it) ?: it.trim().lowercase(Locale.US) }.toSet()
+        val staticMacs = staticLeases.map { MacAddressUtils.normalizeMac(it.macAddress) ?: it.macAddress.trim().lowercase(Locale.US) }.toSet()
 
         fun keyFor(dev: RouterConnectedDevice): String =
-            if (dev.macAddress.isBlank()) dev.ipAddress else MacAddressUtils.normalizeMac(dev.macAddress)
+            if (dev.macAddress.isBlank()) dev.ipAddress else (MacAddressUtils.normalizeMac(dev.macAddress) ?: dev.macAddress.trim().lowercase(Locale.US))
 
         for (h in wlanHosts) {
             val k = keyFor(h)
@@ -533,7 +533,7 @@ object HuaweiXmlCodec {
             val (policy, entries) = parseSecurityMacFilterXml(xml)
             if (policy == "2") {
                 entries.filter { it.enabled }
-                    .map { MacAddressUtils.normalizeMac(it.mac) }
+                    .mapNotNull { MacAddressUtils.normalizeMac(it.mac) }
                     .filter { it.contains(':') && it.length >= 11 }
                     .forEach { blocked += it }
             }
@@ -568,7 +568,7 @@ object HuaweiXmlCodec {
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
         )
         for (m in re.findAll(block)) {
-            val mac = MacAddressUtils.normalizeMac(m.groupValues[1])
+            val mac = MacAddressUtils.normalizeMac(m.groupValues[1]) ?: continue
             if (mac.contains(':') && mac.length >= 11) out += mac
         }
     }

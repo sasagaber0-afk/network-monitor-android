@@ -61,7 +61,6 @@ class VodafoneQuotaSyncEngine @Inject constructor(
 
     suspend fun refreshOAuthSession(
         session: VodafoneOAuthSession,
-        nowEpochSec: Long = Instant.now().epochSecond,
     ): VodafoneOAuthSession? = withContext(Dispatchers.IO) {
         if (session.refreshToken.isBlank()) return@withContext null
         val form = FormBody.Builder()
@@ -162,7 +161,7 @@ class VodafoneQuotaSyncEngine @Inject constructor(
         if (activeSession != null) {
             val exp = activeSession.expiresAtEpochSec
             if (exp != null && exp - nowEpochSec < 60L && activeSession.refreshToken.isNotEmpty()) {
-                refreshOAuthSession(activeSession, nowEpochSec)?.let { activeSession = it }
+                refreshOAuthSession(activeSession)?.let { activeSession = it }
             }
         }
 
@@ -178,7 +177,7 @@ class VodafoneQuotaSyncEngine @Inject constructor(
         var results = runBatch(requests, activeSession)
         val authFailedReqs = results.filter { it.statusCode in setOf(401, 403) }.map { it.captured }
         if (authFailedReqs.isNotEmpty() && activeSession?.refreshToken?.isNotEmpty() == true) {
-            val refreshed = refreshOAuthSession(activeSession, nowEpochSec)
+            val refreshed = refreshOAuthSession(activeSession)
             if (refreshed != null) {
                 activeSession = refreshed
                 val retryResults = runBatch(authFailedReqs, activeSession)

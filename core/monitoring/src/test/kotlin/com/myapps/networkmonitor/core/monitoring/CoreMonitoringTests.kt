@@ -92,9 +92,9 @@ class CoreMonitoringTests {
     @Test
     fun `TrafficRateCalculator baseline handles interface switches safely`() {
         val calc = TrafficRateCalculator()
-        val first = calc.sample(InterfaceCounters("wlan0", 1000L, 500L, 1_000_000_000L), 1000L)
+        val first = calc.sample(InterfaceCounters("wlan0", 1000L, 500L, timestampNanos = 1_000_000_000L), 1000L)
         assertEquals(0L, first.bytesInDelta)
-        val second = calc.sample(InterfaceCounters("wlan0", 3000L, 1500L, 2_000_000_000L), 2000L)
+        val second = calc.sample(InterfaceCounters("wlan0", 3000L, 1500L, timestampNanos = 2_000_000_000L), 2000L)
         assertEquals(2000L, second.bytesInDelta)
         assertEquals(2000.0, second.bytesInPerSec, 0.1)
     }

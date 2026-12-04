@@ -310,7 +310,7 @@ object VodafoneParsers {
         val buckets = (root["bucket"] as? JsonArray) ?: (root["usageConsumptionReport"] as? JsonArray)
         if (buckets != null || pathHint.contains("usageConsumption", ignoreCase = true)) {
             handled = true
-            meta = parseDxlUsageBuckets(meta, buckets ?: JsonArray(), nowEpochSec)
+            meta = parseDxlUsageBuckets(meta, buckets ?: JsonArray(emptyList()), nowEpochSec)
         }
 
         val balanceItems = (root["balanceDetails"] as? JsonArray)

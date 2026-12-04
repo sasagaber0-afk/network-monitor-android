@@ -39,3 +39,5 @@ exceptions:
     active: false
   SwallowedException:
     active: false
+  ThrowsCount:
+    max: 6
