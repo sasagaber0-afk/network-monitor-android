@@ -50,6 +50,7 @@ fun OverviewScreen(
     onOpenVodafoneTab: () -> Unit,
     onOpenRouterTab: () -> Unit,
     onOpenSetup: () -> Unit = {},
+    onOpenUserGuide: () -> Unit = {},
 ) {
     val unit = state.preferences.speedDisplayUnit
     val net = state.activeNetwork
@@ -214,6 +215,9 @@ fun OverviewScreen(
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = onOpenVodafoneTab, modifier = Modifier.weight(1f)) { Text("Open Vodafone") }
                         OutlinedButton(onClick = onOpenRouterTab, modifier = Modifier.weight(1f)) { Text("Open Router") }
+                    }
+                    OutlinedButton(onClick = onOpenUserGuide, modifier = Modifier.fillMaxWidth()) {
+                        Text("User Guide • دليل الاستخدام")
                     }
                 }
             }

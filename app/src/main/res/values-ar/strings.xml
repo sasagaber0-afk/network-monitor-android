@@ -31,4 +31,6 @@
     <string name="appearance_theme_mode">وضع الإضاءة</string>
     <string name="appearance_palette">لوحة الألوان</string>
     <string name="appearance_amoled">أسود أموليد داكن بالكامل</string>
+    <string name="title_user_guide">دليل الاستخدام</string>
+    <string name="action_user_guide">دليل الاستخدام</string>
 </resources>

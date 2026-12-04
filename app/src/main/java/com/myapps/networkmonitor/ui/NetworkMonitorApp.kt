@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Router
@@ -53,6 +54,7 @@ import com.myapps.networkmonitor.ui.screens.QualityScreen
 import com.myapps.networkmonitor.ui.screens.RouterScreen
 import com.myapps.networkmonitor.ui.screens.SettingsScreen
 import com.myapps.networkmonitor.ui.screens.SetupPermissionsScreen
+import com.myapps.networkmonitor.ui.screens.UserGuideScreen
 import com.myapps.networkmonitor.ui.screens.VodafoneScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -67,6 +69,7 @@ private object Routes {
     const val SETTINGS = "settings"
     const val ISP_WEB_LOGIN = "isp_web_login"
     const val SETUP = "setup"
+    const val USER_GUIDE = "user_guide"
 }
 
 internal val ALL_APP_ROUTES = listOf(
@@ -79,6 +82,7 @@ internal val ALL_APP_ROUTES = listOf(
     Routes.SETTINGS,
     Routes.ISP_WEB_LOGIN,
     Routes.SETUP,
+    Routes.USER_GUIDE,
 )
 
 private data class BottomTab(val route: String, val label: String, val icon: ImageVector)
@@ -155,18 +159,29 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
                                     Routes.ANALYTICS -> "Usage Analytics & Export"
                                     Routes.SETTINGS -> "Settings & Updates"
                                     Routes.SETUP -> "Permissions & Setup"
+                                    Routes.USER_GUIDE -> "User Guide • دليل الاستخدام"
                                     else -> "NetworkMonitor"
                                 }
                             )
                         },
                         navigationIcon = {
-                            if (currentRoute == Routes.ANALYTICS || currentRoute == Routes.SETTINGS || currentRoute == Routes.SETUP) {
+                            if (
+                                currentRoute == Routes.ANALYTICS ||
+                                currentRoute == Routes.SETTINGS ||
+                                currentRoute == Routes.SETUP ||
+                                currentRoute == Routes.USER_GUIDE
+                            ) {
                                 IconButton(onClick = { navController.popBackStack() }) {
                                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                                 }
                             }
                         },
                         actions = {
+                            IconButton(onClick = {
+                                navController.navigate(Routes.USER_GUIDE) { launchSingleTop = true }
+                            }) {
+                                Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = "User Guide")
+                            }
                             IconButton(onClick = {
                                 viewModel.refreshKnownNetworksAndAnalytics()
                                 navController.navigate(Routes.ANALYTICS) { launchSingleTop = true }
@@ -224,6 +239,7 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
                             runCatching { permLauncher.launch(reqs) }
                         },
                         onOpenSetup = { navController.navigate(Routes.SETUP) { launchSingleTop = true } },
+                        onOpenUserGuide = { navController.navigate(Routes.USER_GUIDE) { launchSingleTop = true } },
                         onToggleHotspotOverride = viewModel::setHotspotOverride,
                         onOpenVodafoneTab = {
                             navController.navigate(Routes.VODAFONE) {
@@ -342,6 +358,7 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
                         onSetPalette = viewModel::setColorPalette,
                         onSetAmoled = viewModel::setAmoledBlack,
                         onOpenSetup = { navController.navigate(Routes.SETUP) { launchSingleTop = true } },
+                        onOpenUserGuide = { navController.navigate(Routes.USER_GUIDE) { launchSingleTop = true } },
                         onStopMonitoring = viewModel::stopMonitoringService,
                         onCheckUpdate = { viewModel.checkForUpdate(forceRefresh = true) },
                         onDownloadInstallUpdate = { manifest ->
@@ -375,6 +392,24 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
                         },
                         onRequestVpnConsent = {
                             viewModel.startOrStopVpn(true)?.let { runCatching { vpnPrepareLauncher.launch(it) } }
+                        },
+                    )
+                }
+                composable(Routes.USER_GUIDE) {
+                    UserGuideScreen(
+                        state = state,
+                        onNavigateRoute = { target ->
+                            val isBottomTab = bottomTabs.any { it.route == target }
+                            if (target == Routes.ANALYTICS) {
+                                viewModel.refreshKnownNetworksAndAnalytics()
+                            }
+                            navController.navigate(target) {
+                                if (isBottomTab) {
+                                    popUpTo(Routes.OVERVIEW) { saveState = true }
+                                    restoreState = true
+                                }
+                                launchSingleTop = true
+                            }
                         },
                     )
                 }

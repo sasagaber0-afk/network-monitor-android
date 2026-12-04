@@ -374,6 +374,7 @@ class StartupResilienceTests {
     @Test
     fun `Scenario 13 - Setup route, consistent network naming, and theme or quota controls work`() = runBlocking {
         assertTrue("setup route must be registered", "setup" in ALL_APP_ROUTES)
+        assertTrue("user_guide route must be registered", "user_guide" in ALL_APP_ROUTES)
 
         val liveIdentity = NetworkIdentity(
             fingerprintId = "net_sasa_gaber",

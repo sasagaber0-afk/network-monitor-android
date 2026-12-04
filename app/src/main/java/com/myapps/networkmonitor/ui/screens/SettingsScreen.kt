@@ -46,6 +46,7 @@ fun SettingsScreen(
     onSetPalette: (String) -> Unit,
     onSetAmoled: (Boolean) -> Unit,
     onOpenSetup: () -> Unit,
+    onOpenUserGuide: () -> Unit = {},
     onStopMonitoring: () -> Unit,
     onCheckUpdate: () -> Unit,
     onDownloadInstallUpdate: (ReleaseManifest) -> Unit,
@@ -164,6 +165,7 @@ fun SettingsScreen(
                         Switch(checked = prefs.amoledBlack, onCheckedChange = onSetAmoled)
                     }
                     Button(onClick = onOpenSetup) { Text("Permissions & Battery Setup") }
+                    OutlinedButton(onClick = onOpenUserGuide) { Text("User Guide • دليل الاستخدام") }
                 }
             }
         }

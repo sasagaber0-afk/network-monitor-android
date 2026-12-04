@@ -31,4 +31,6 @@
     <string name="appearance_theme_mode">Theme Mode</string>
     <string name="appearance_palette">Color Palette</string>
     <string name="appearance_amoled">AMOLED Pure Black (Dark Mode)</string>
+    <string name="title_user_guide">User Guide</string>
+    <string name="action_user_guide">User Guide</string>
 </resources>
