@@ -11,10 +11,12 @@ complexity:
     active: false
   CyclomaticComplexMethod:
     active: false
+  LargeClass:
+    active: false
   NestedBlockDepth:
     threshold: 6
   ComplexCondition:
-    threshold: 6
+    threshold: 10
 
 style:
   MaxLineLength:

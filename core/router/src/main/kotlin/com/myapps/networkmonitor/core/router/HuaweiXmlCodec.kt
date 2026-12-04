@@ -8,8 +8,11 @@ import com.myapps.networkmonitor.core.model.RouterLTEBandInfo
 import com.myapps.networkmonitor.core.model.RouterSMSMessage
 import com.myapps.networkmonitor.core.model.RouterStaticDhcpLease
 import com.myapps.networkmonitor.core.model.SubnetCalculator
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import java.util.Locale
 import kotlin.math.roundToLong
 
@@ -267,7 +270,7 @@ object HuaweiXmlCodec {
         val sinr = parseSignedIntMetric(parseXmlTag(xml, "sinr"))
         val cell = nonEmpty(parseXmlTag(xml, "cell_id"))
         val band = nonEmpty(parseXmlTag(xml, "band"))
-        if (rsrp == null && rsrq == null && rssi == null && sinr == null && cell == null && band == null) return null
+        if (listOf(rsrp, rsrq, rssi, sinr, cell, band).all { it == null }) return null
         return DeviceSignalParsed(
             rsrpDbm = rsrp,
             rsrqDb = rsrq,
@@ -383,34 +386,26 @@ object HuaweiXmlCodec {
     }
 
     private fun parseJsonHostPayload(trimmed: String): List<RouterConnectedDevice> = runCatching {
-        val array: JSONArray? = when {
-            trimmed.startsWith("[") -> JSONArray(trimmed)
-            else -> {
-                val root = JSONObject(trimmed)
-                val hostsAny = root.opt("Hosts")
-                when (hostsAny) {
-                    is JSONArray -> hostsAny
-                    is JSONObject -> hostsAny.optJSONArray("Host")
-                    else -> root.optJSONArray("Host")
-                }
+        val elem = Json.parseToJsonElement(trimmed)
+        val array: JsonArray? = when (elem) {
+            is JsonArray -> elem
+            is JsonObject -> when (val hostsAny = elem["Hosts"]) {
+                is JsonArray -> hostsAny
+                is JsonObject -> hostsAny["Host"] as? JsonArray
+                else -> elem["Host"] as? JsonArray
             }
+            else -> null
         }
-        if (array == null) return@runCatching emptyList()
-        buildList {
-            for (i in 0 until array.length()) {
-                val obj = array.optJSONObject(i) ?: continue
-                parseJsonHostObject(obj)?.let { add(it) }
-            }
-        }
+        array?.mapNotNull { item -> (item as? JsonObject)?.let(::parseJsonHostObject) }.orEmpty()
     }.getOrDefault(emptyList())
 
-    private fun parseJsonHostObject(obj: JSONObject): RouterConnectedDevice? {
+    private fun parseJsonHostObject(obj: JsonObject): RouterConnectedDevice? {
         fun str(vararg keys: String): String? = keys.firstNotNullOfOrNull { k ->
-            obj.optString(k, "").trim().takeIf { it.isNotEmpty() && it != "null" }
+            (obj[k] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
         }
         fun numLong(vararg keys: String): Long? = keys.firstNotNullOfOrNull { k ->
-            if (!obj.has(k) || obj.isNull(k)) return@firstNotNullOfOrNull null
-            obj.optString(k).trim().toDoubleOrNull()?.roundToLong()
+            val prim = obj[k] as? JsonPrimitive ?: return@firstNotNullOfOrNull null
+            prim.contentOrNull?.trim()?.toDoubleOrNull()?.roundToLong()
         }
         fun numInt(vararg keys: String): Int? = numLong(*keys)?.toInt()
 

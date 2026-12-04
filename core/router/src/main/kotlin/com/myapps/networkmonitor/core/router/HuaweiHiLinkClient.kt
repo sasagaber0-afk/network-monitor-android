@@ -86,7 +86,7 @@ class HuaweiHiLinkClient @Inject constructor(
 
         val password = adminPassword ?: secretVault.getSecret(TinkSecretVault.routerPasswordKey(routerKey))
 
-        val (monthRes, trafficRes, statusRes, basicRes, plmnRes, startDateRes, notifRes, dataSwitchRes) = coroutineScope {
+        val baseSnap = coroutineScope {
             val m = async { fetchXml(gatewayIp, routerKey, "/api/monitoring/month_statistics", wifiNetwork) }
             val t = async { fetchXml(gatewayIp, routerKey, "/api/monitoring/traffic-statistics", wifiNetwork) }
             val s = async { fetchXml(gatewayIp, routerKey, "/api/monitoring/status", wifiNetwork) }
@@ -98,14 +98,14 @@ class HuaweiHiLinkClient @Inject constructor(
             Octet(m.await(), t.await(), s.await(), b.await(), p.await(), sd.await(), n.await(), ds.await())
         }
 
-        val month = monthRes.xml?.let(HuaweiXmlCodec::parseMonthStatisticsXml)
-        val traffic = trafficRes.xml?.let(HuaweiXmlCodec::parseTrafficStatisticsXml)
-        val status = statusRes.xml?.let(HuaweiXmlCodec::parseMonitoringStatusXml)
-        val basic = basicRes.xml?.let(HuaweiXmlCodec::parseBasicInformationXml)
-        val plmn = plmnRes.xml?.let(HuaweiXmlCodec::parsePlmnXml)
-        val startDate = startDateRes.xml?.let(HuaweiXmlCodec::parseStartDateXml)
-        val unread = notifRes.xml?.let(HuaweiXmlCodec::parseNotificationsUnread)
-        val mobileDataOn = dataSwitchRes.xml?.let { HuaweiXmlCodec.parseXmlTag(it, "dataswitch") != "0" } ?: true
+        val month = baseSnap.a.xml?.let(HuaweiXmlCodec::parseMonthStatisticsXml)
+        val traffic = baseSnap.b.xml?.let(HuaweiXmlCodec::parseTrafficStatisticsXml)
+        val status = baseSnap.c.xml?.let(HuaweiXmlCodec::parseMonitoringStatusXml)
+        val basic = baseSnap.d.xml?.let(HuaweiXmlCodec::parseBasicInformationXml)
+        val plmn = baseSnap.e.xml?.let(HuaweiXmlCodec::parsePlmnXml)
+        val startDate = baseSnap.f.xml?.let(HuaweiXmlCodec::parseStartDateXml)
+        val unread = baseSnap.g.xml?.let(HuaweiXmlCodec::parseNotificationsUnread)
+        val mobileDataOn = baseSnap.h.xml?.let { HuaweiXmlCodec.parseXmlTag(it, "dataswitch") != "0" } ?: true
 
         if (month == null && traffic == null && status == null && basic == null) {
             return@withContext null

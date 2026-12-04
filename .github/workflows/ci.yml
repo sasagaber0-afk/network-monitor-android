@@ -43,7 +43,7 @@ jobs:
         run: gradle detekt --no-daemon
 
       - name: Run all JVM & Robolectric unit tests (all modules + github/play flavors)
-        if: ${{ steps.setup-gradle.outcome == 'success' }}
+        if: ${{ always() && steps.setup-gradle.outcome == 'success' }}
         run: >
           gradle
           :core:model:test
@@ -64,7 +64,7 @@ jobs:
           --no-daemon
 
       - name: Build Debug APKs (github + play flavors)
-        if: ${{ steps.setup-gradle.outcome == 'success' }}
+        if: ${{ always() && steps.setup-gradle.outcome == 'success' }}
         run: gradle :app:assembleGithubDebug :app:assemblePlayDebug --no-daemon
 
       - name: Upload test reports on failure
