@@ -82,7 +82,7 @@ object TunnelRuntimeStats {
     )
 }
 
-internal class BandwidthBucket(initialBytesPerSec: Long) {
+class BandwidthBucket(initialBytesPerSec: Long) {
     @Volatile
     private var rateBytesPerSec: Double = initialBytesPerSec.coerceAtLeast(1024L).toDouble()
     private var tokens: Double = maxOf(rateBytesPerSec * 0.2, 4000.0)
