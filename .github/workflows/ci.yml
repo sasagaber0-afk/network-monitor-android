@@ -60,6 +60,7 @@ jobs:
           :core:updater:testPlayDebugUnitTest
           :app:testGithubDebugUnitTest
           :app:testPlayDebugUnitTest
+          --continue
           --no-daemon
 
       - name: Build Debug APKs (github + play flavors)
