@@ -376,10 +376,10 @@ class StartupResilienceTests {
             score = 0,
         )
         val storedResolved = NetworkDisplayNameResolver.resolveForStored(
-            transportType = NetworkTransportType.WIFI,
-            rawSsid = "Sasa gaber",
             userFriendlyName = null,
-            interfaceName = "wlan0",
+            ssid = "Sasa gaber",
+            transportWireValue = NetworkTransportType.WIFI.wireValue,
+            isHotspot = false,
         )
         assertEquals("Sasa gaber", liveIdentity.resolvedDisplayName())
         assertEquals(liveIdentity.resolvedDisplayName(), storedResolved)
@@ -390,9 +390,9 @@ class StartupResilienceTests {
             idleUntilCompleted(vm.setColorPalette("emerald"))
             idleUntilCompleted(vm.setAmoledBlack(true))
             idleUntilCompleted(vm.setThemeMode("dark"))
-            assertEquals("emerald", vm.uiState.value.colorPalette)
-            assertTrue(vm.uiState.value.amoledBlack)
-            assertEquals("dark", vm.uiState.value.themeMode)
+            assertEquals("emerald", vm.uiState.value.preferences.colorPalette)
+            assertTrue(vm.uiState.value.preferences.amoledBlack)
+            assertEquals("dark", vm.uiState.value.preferences.themeMode)
 
             vm.setGlobalSpeedLimit(256_000L)
             assertEquals(256_000L, vm.uiState.value.vpnSnapshot.globalSpeedLimitBps)
