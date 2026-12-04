@@ -15,6 +15,7 @@ import com.myapps.networkmonitor.core.database.toModel
 import com.myapps.networkmonitor.core.model.AppRuleRecord
 import com.myapps.networkmonitor.core.model.BillingCycleCalculator
 import com.myapps.networkmonitor.core.model.CleanBrowsingPreset
+import com.myapps.networkmonitor.core.model.HotspotConfidence
 import com.myapps.networkmonitor.core.model.MenuBarContentMode
 import com.myapps.networkmonitor.core.model.RouterAntennaMode
 import com.myapps.networkmonitor.core.model.RouterDevicePolicyRecord
@@ -26,6 +27,7 @@ import com.myapps.networkmonitor.core.model.VodafoneCompanionConfig
 import com.myapps.networkmonitor.core.model.VodafoneGatewayMode
 import com.myapps.networkmonitor.core.model.VodafoneGuardConfig
 import com.myapps.networkmonitor.core.model.VodafoneOAuthSession
+import com.myapps.networkmonitor.core.monitoring.AndroidNetworkIdentifier
 import com.myapps.networkmonitor.core.monitoring.AndroidRouteResolver
 import com.myapps.networkmonitor.core.network.NetworkDiagnosticsEngine
 import com.myapps.networkmonitor.core.router.HuaweiHiLinkClient
@@ -57,6 +59,7 @@ class MainViewModel @Inject constructor(
     private val repository: NetworkDatabaseRepository,
     private val preferencesStore: PreferencesStore,
     private val routeResolver: AndroidRouteResolver,
+    private val networkIdentifier: AndroidNetworkIdentifier,
     private val diagnosticsEngine: NetworkDiagnosticsEngine,
     private val hiLinkClient: HuaweiHiLinkClient,
     private val vodafoneEngine: VodafoneQuotaSyncEngine,
@@ -90,6 +93,18 @@ class MainViewModel @Inject constructor(
             monthlyQuotaBytes = cur.monthlyQuotaBytes,
             billingCycleDay = cur.billingCycleDay,
         )
+        val active = uiState.value.activeNetwork
+        if (active != null && active.fingerprintId == networkId) {
+            val updatedIdentity = networkIdentifier.identifyCurrentNetwork(
+                userOverrideHotspot = overrideHotspot,
+                userFriendlyName = cur.userFriendlyName,
+            )?.takeIf { it.fingerprintId == networkId } ?: active.copy(
+                isHotspot = overrideHotspot ?: active.isHotspot,
+                confidence = if (overrideHotspot != null) HotspotConfidence.MANUAL_OVERRIDE else active.confidence,
+                userOverrideHotspot = overrideHotspot,
+            )
+            runtimeHub.updateState { it.copy(activeNetwork = updatedIdentity) }
+        }
         refreshKnownNetworksAndAnalytics(networkId)
     }
 
@@ -485,7 +500,7 @@ class MainViewModel @Inject constructor(
         }
 
     fun addCustomBlockedDomain(domain: String) = viewModelScope.launch {
-        val clean = domain.trim().lowercase()
+        val clean = domain.lowercase().filterNot { it.isWhitespace() }.trim('.')
         if (clean.isEmpty()) return@launch
         val curCfg = uiState.value.vodafoneState.gatewayConfig
         val nextDomains = (curCfg.customBlockedDomains + clean).distinct()

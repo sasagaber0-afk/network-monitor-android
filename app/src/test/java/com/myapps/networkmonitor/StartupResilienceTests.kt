@@ -13,12 +13,16 @@ import androidx.test.core.app.ApplicationProvider
 import com.myapps.networkmonitor.core.database.NetworkEntity
 import com.myapps.networkmonitor.core.database.VodafoneAccountStateEntity
 import com.myapps.networkmonitor.core.model.AppRuleRecord
+import com.myapps.networkmonitor.core.model.HotspotConfidence
+import com.myapps.networkmonitor.core.model.NetworkIdentity
+import com.myapps.networkmonitor.core.model.NetworkTransportType
 import com.myapps.networkmonitor.core.model.VodafoneAccountState
 import com.myapps.networkmonitor.core.model.VodafoneOAuthSession
 import com.myapps.networkmonitor.service.NetworkMonitorService
 import com.myapps.networkmonitor.ui.ALL_APP_ROUTES
 import com.myapps.networkmonitor.ui.MainViewModel
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -304,6 +308,53 @@ class StartupResilienceTests {
             assertTrue(exportedFiles.any { it.extension == "csv" && it.length() > 0L })
             assertTrue(exportedFiles.any { it.extension == "db" && it.length() > 0L })
         } finally {
+            activityController.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun `Scenario 12 - Hotspot override updates active UI state and custom blocked domains strip whitespace`() {
+        val activityController = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val serviceController = Robolectric.buildService(NetworkMonitorService::class.java)
+            .create()
+            .startCommand(0, 0)
+        val activity = activityController.get()
+        val svc = serviceController.get()
+        try {
+            val seed = NetworkIdentity(
+                fingerprintId = "test-fp-wlan0",
+                interfaceName = "wlan0",
+                transportType = NetworkTransportType.WIFI,
+                ssid = "HomeWiFi",
+                isHotspot = false,
+                confidence = HotspotConfidence.NONE,
+                score = 0,
+            )
+            runBlocking { svc.repository.ensureNetwork(seed) }
+            svc.runtimeHub.updateState { it.copy(activeNetwork = seed) }
+
+            val vm = ViewModelProvider(activity)[MainViewModel::class.java]
+            idleUntilCompleted(vm.setHotspotOverride("test-fp-wlan0", true))
+            val overriddenHotspot = vm.uiState.value.activeNetwork
+            assertNotNull(overriddenHotspot)
+            assertTrue(overriddenHotspot!!.isHotspot)
+            assertEquals(true, overriddenHotspot.userOverrideHotspot)
+            assertEquals(HotspotConfidence.MANUAL_OVERRIDE, overriddenHotspot.confidence)
+            assertEquals(true, runBlocking { svc.repository.db.networkDao().getById("test-fp-wlan0")?.userOverrideHotspot })
+
+            idleUntilCompleted(vm.setHotspotOverride("test-fp-wlan0", false))
+            val overriddenFixed = vm.uiState.value.activeNetwork
+            assertNotNull(overriddenFixed)
+            assertFalse(overriddenFixed!!.isHotspot)
+            assertEquals(false, overriddenFixed.userOverrideHotspot)
+
+            idleUntilCompleted(vm.addCustomBlockedDomain("  qa-test. example. "))
+            assertEquals(listOf("qa-test.example"), vm.uiState.value.vodafoneState.gatewayConfig.customBlockedDomains)
+
+            idleUntilCompleted(vm.removeCustomBlockedDomain("qa-test.example"))
+            assertTrue(vm.uiState.value.vodafoneState.gatewayConfig.customBlockedDomains.isEmpty())
+        } finally {
+            serviceController.destroy()
             activityController.pause().stop().destroy()
         }
     }

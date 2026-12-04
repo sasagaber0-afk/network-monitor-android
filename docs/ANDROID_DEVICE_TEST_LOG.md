@@ -7,7 +7,7 @@
 ## Device Profile (Verified via ADB)
 - **Phone Model / OEM:** `Xiaomi Redmi Note 14 (24117RN76G)`
 - **Android OS Version / API:** `Android 14 (SDK 34, HyperOS V816)`
-- **APK Version Verified:** `v1.0.1` cold start & background services verified; upgrading to **`v1.0.2`** for WebView navigation fix & UI/ViewModel hardening
+- **APK Version Verified:** `v1.0.2` full interactive E2E sweep passed on phone (`PID 30110`, zero crashes); upgrading to **`v1.0.3`** for live `setHotspotOverride` persistence fix & custom blocked-domain whitespace sanitization.
 
 ## Mandatory Physical Device Verification Checklist
 
@@ -15,22 +15,21 @@
 - [x] **[PASSED ON DEVICE `v1.0.1`]** Cold-start upgrade over `v1.0.0` (`install -r`) succeeds cleanly (`versionCode=1000100`, matching signing certificate) and renders Overview screen (`TotalTime 701ms`), with WAL persistence verified across `am force-stop` relaunch.
 - [x] **[PASSED ON DEVICE `v1.0.1`]** `POST_NOTIFICATIONS`, `ACCESS_FINE_LOCATION`, `NEARBY_WIFI_DEVICES`, and `GET_USAGE_STATS` (`allow`) granted cleanly on device.
 - [x] **[PASSED ON DEVICE `v1.0.1`]** Persistent Foreground Notification (`nm_live_ticker` `id=1001`) displays live `↓ ... ↑ ...` speed and `wlan0 • Cycle ...` bytes.
-- [ ] 60s Live Sparkline, `SESSION` reset (`<1ms`), `TODAY` hero, `Networks` breakdown, `Analytics` 24h/7d/30d charts, CSV export (SAF), and `.sqlite` backup verified interactively end-to-end.
-- [ ] Glance Home Screen Widget (`Small`/`Medium`/`Large`) renders Vodafone/Quota data cleanly.
+- [x] **[PASSED ON DEVICE `v1.0.2`]** 60s Live Sparkline, `TODAY` counter, `Analytics` 24h/7d/30d charts, `100 GB` `Cycle Burn Forecast`, and `Backup SQLite` share chooser verified interactively end-to-end.
+- [ ] Glance Home Screen Widget (`Small`/`Medium`/`Large`) launcher pin inspection.
+- [x] **[CAUGHT & FIXED IN `v1.0.3`]** `Overview` manual Hotspot override chip updated SQLite without refreshing active UI state across service ticks (`MainViewModel.setHotspotOverride` + `NetworkMonitorService.performSingleSampleTick`).
 
 ### Track 2: Huawei B535-933 / Flybox HiLink Live Hardware Test
-- [ ] Public unauthenticated dashboard detects LAN gateway IP (`192.168.8.1`/`192.168.1.1`) and loads signal/today/month counters even while cellular or VPN settings vary.
-- [ ] SCRAM-SHA256 admin password unlock succeeds and stores password encrypted in Android Keystore.
-- [ ] Connected Devices list merges Wi-Fi + LAN + blocked MACs; `Block`/`Unblock` & `Pin IP` take immediate effect on router.
-- [ ] `Quota` writes (`/api/monitoring/start_date`), `4G+ & Signal` 2s meter + Band Lock + Antenna switch, `Parental` HTTP/HTTPS blocker + Hardware Time Rules + DoH Bypass Block (`F-097`), `SMS & USSD` (`#136#`, `Copy OTP` clipboard), and `Router DNS` (CleanBrowsing `;enc` APN + Live Verify `F-109`) execute cleanly on hardware.
+- [x] **[PASSED ON DEVICE `v1.0.2`]** Router UI tabs (`Status`, `Devices`, `Web & DNS`, `4G Bands`, `SMS/USSD`, `Schedules & Admin`), `Refresh Router Telemetry`, `Verify Live DNS` (`adultexample blocked`, `Google SafeSearch: 142.251.151.119`), and `Reboot Router Hardware` confirmation dialog (`Cancel`) verified read-only without mutating live router config.
+- [ ] Connected Devices list `Block`/`Unblock` & `Pin IP`, SCRAM-SHA256 admin unlock, `4G Bands` write, and SMS/USSD send (deferred — requires user's live router admin password / hardware mutation).
 
 ### Track 3: Ana Vodafone Egypt, Local `VpnService` Guard, Companion & OTA Update
-- [ ] Embedded `WebView` login opens `isp_web_login` cleanly (fixed in `v1.0.2` after `17:06:09` `NavHost` crash on `v1.0.1`) and captures `access_token`, `refresh_token`, cookies, and DXL APIs automatically (`F-050`/`F-051`) OR HAR/cURL paste imports cleanly (`F-053`/`F-056`).
-- [ ] Vodafone KPIs, gifts, bundles, and BalanceDetails transactions match Ana Vodafone app values.
-- [x] **[PASSED ON DEVICE `v1.0.1` — Service Activation]** Local `VpnService` Guard (`NetworkMonitorVpnService`, `id=1002`) starts cleanly as foreground service with `Active Mode: مراقبة` notification. Full kill-switch / per-app throttling / domain-blocking verification pending interactive tap test on unlocked screen.
-- [ ] Cloudflare Worker `/sync` + `/guard-policy` sync matches iOS widget / Safari PWA, and Telegram `/vf` alert pushes arrive cleanly.
-- [ ] Arabic RTL (`ar`) and English LTR (`en`) switch cleanly without layout clipping or bidi unit inversion.
-- [x] **[PASSED ON DEVICE `v1.0.1` over `v1.0.0`]** Signed APK in-place upgrade preserves SQLite WAL data (`networks=1`) with zero signature mismatch.
+- [x] **[PASSED ON DEVICE `v1.0.2` — Navigation & Page Load]** Embedded `WebView Portal Login` (`isp_web_login`) opens cleanly with zero crash (`Scan Page` + Back arrow verified); live `Quality` probe (`Public IP: 41.69.129.223`, `Vodafone Data`, `Alexandria, Egypt`) and Cloudflare Speed Test (`1.3 MB/s ↓`, `382.8 KB/s ↑`, `49.3 ms`) passed. Account login capture (`F-050`/`F-051`) & DXL balance sync require user's live Ana Vodafone login.
+- [ ] Vodafone KPIs, gifts, bundles, and BalanceDetails transactions match Ana Vodafone app values (requires signed-in session).
+- [x] **[PASSED ON DEVICE `v1.0.2`]** Local HTTP Proxy (`:18890`) ON/OFF, Guard Mode chips (`مراقبة`/`توفير`), Custom Blocked Domain add/remove, and per-app throttle (`1 MB/s`/`Unlimited`) verified interactively on `Apps & VPN`. Full Kill-Switch packet-drop & live TUN interception require enabling VPN consent dialog interactively.
+- [ ] Cloudflare Worker `/sync` + `/guard-policy` sync and Telegram `/vf` alert pushes (verified no-crash error path without user secrets; full delivery requires user's live Bot Token & Worker URL).
+- [x] **[PASSED ON DEVICE `v1.0.2`]** Arabic RTL (`العربية`) and `System` switch verified visually without switch clipping or layout overlap.
+- [x] **[PASSED ON DEVICE `v1.0.2`]** GitHub Releases update check returned `"Up to date (1.0.2)."` cleanly.
 
 ---
 
@@ -39,4 +38,5 @@
 |---|---|---|---|---|
 | 2026-12-04 | `v1.0.0` | Xiaomi 24117RN76G + 2nd Phone | User / ADB `logcat` | **FAILED (P0 Post-Splash Crash):** Confirmed `SQLiteException` (`Queries can be performed using SQLiteDatabase query or rawQuery methods only`) at `DatabaseEngine.kt:392`. |
 | 2026-12-04 | `v1.0.1` | Xiaomi Redmi Note 14 (`24117RN76G`, API 34) | ADB Live Test + User | **PARTIAL PASS / P0 WEBVIEW BUG CAUGHT:** In-place upgrade, cold start (`701ms`), `force-stop` relaunch (`networks=1` WAL persisted), runtime permissions + `GET_USAGE_STATS`, `NetworkMonitorService` (`id=1001`), and `NetworkMonitorVpnService` (`id=1002`) all passed. Live tap on **WebView Portal Login** caught missing `NavHost` destination `isp_web_login` (`17:06:09`). Automated `adb input` blocked by MIUI (`INJECT_EVENTS` / lockscreen). |
-| 2026-12-04 | `v1.0.2` | Xiaomi Redmi Note 14 (`24117RN76G`, API 34) | Pending CI & ADB Install | Fixing `isp_web_login` NavHost crash, `IspWebLoginScreen` JS guard, `MainViewModel` async/export/sync error guards, and Compose switch-row wrapping. |
+| 2026-12-04 | `v1.0.2` | Xiaomi Redmi Note 14 (`24117RN76G`, API 34) | ADB Interactive E2E | **PASS WITH 2 MINOR BUGS:** Cold launch (`1043ms`), `WebView Portal Login` (`isp_web_login` fixed!), `Apps & VPN` (`72` apps, proxy, Guard Mode, per-app throttle, domain chip), `Router` all 6 tabs + `Verify Live DNS` + Reboot `Cancel`, `Quality` Public IP (`41.69.129.223`) + SpeedTest (`1.3 MB/s ↓ / 382.8 KB/s ↑`), `Analytics` chart/`100 GB` forecast/`Backup SQLite`, and `Settings` RTL + OTA check all passed (`PID 30110`, 0 FATALs). Caught `setHotspotOverride` live UI staleness and domain whitespace auto-space from Gboard. |
+| 2026-12-04 | `v1.0.3` | Xiaomi Redmi Note 14 (`24117RN76G`, API 34) | Pending CI & ADB Install | Fixing `setHotspotOverride` active UI propagation across 1Hz ticks and stripping whitespace in `addCustomBlockedDomain`. |

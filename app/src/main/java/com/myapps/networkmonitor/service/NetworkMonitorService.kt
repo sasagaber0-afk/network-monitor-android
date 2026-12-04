@@ -28,6 +28,7 @@ import com.myapps.networkmonitor.core.database.NetworkDatabaseRepository
 import com.myapps.networkmonitor.core.database.PreferencesStore
 import com.myapps.networkmonitor.core.database.UsageAccumulator
 import com.myapps.networkmonitor.core.model.BillingCycleCalculator
+import com.myapps.networkmonitor.core.model.HotspotConfidence
 import com.myapps.networkmonitor.core.model.MenuBarContentMode
 import com.myapps.networkmonitor.core.model.NetworkIdentity
 import com.myapps.networkmonitor.core.model.NetworkTransportType
@@ -215,7 +216,28 @@ class NetworkMonitorService : Service() {
 
     private suspend fun performSingleSampleTick() {
         val route = routeResolver.resolveCurrentRoute()
-        val identity = networkIdentifier.identifyCurrentNetwork()
+        val rawIdentity = networkIdentifier.identifyCurrentNetwork()
+        val persistedBefore = rawIdentity?.let { repository.db.networkDao().getById(it.fingerprintId) }
+        val identity = if (
+            rawIdentity != null &&
+            (persistedBefore?.userOverrideHotspot != null || persistedBefore?.userFriendlyName != null)
+        ) {
+            networkIdentifier.identifyCurrentNetwork(
+                userOverrideHotspot = persistedBefore.userOverrideHotspot,
+                userFriendlyName = persistedBefore.userFriendlyName,
+            )?.takeIf { it.fingerprintId == rawIdentity.fingerprintId } ?: rawIdentity.copy(
+                isHotspot = persistedBefore.userOverrideHotspot ?: rawIdentity.isHotspot,
+                confidence = if (persistedBefore.userOverrideHotspot != null) {
+                    HotspotConfidence.MANUAL_OVERRIDE
+                } else {
+                    rawIdentity.confidence
+                },
+                userFriendlyName = persistedBefore.userFriendlyName,
+                userOverrideHotspot = persistedBefore.userOverrideHotspot,
+            )
+        } else {
+            rawIdentity
+        }
         val tick = trafficMonitor.sample(route)
 
         if (identity != null) {
