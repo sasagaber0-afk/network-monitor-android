@@ -91,6 +91,7 @@ data class DashboardUiState(
     val hasUsageStatsPermission: Boolean = false,
     val hasNotificationsPermission: Boolean = true,
     val hasLocationPermission: Boolean = false,
+    val hasLocationServicesEnabled: Boolean = true,
     val isUiForeground: Boolean = true,
     val statusBannerMessage: String? = null,
 )

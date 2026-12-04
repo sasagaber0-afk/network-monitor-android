@@ -29,13 +29,18 @@ data class NetworkIdentity(
     val interfaceName: String,
     val transportType: NetworkTransportType,
     val ssid: String? = null,
+    val carrierName: String? = null,
     val isHotspot: Boolean,
     val confidence: HotspotConfidence,
     val score: Int,
     val detectionReasons: List<String> = emptyList(),
     val userFriendlyName: String? = null,
     val userOverrideHotspot: Boolean? = null,
-)
+    val displayName: String = "",
+    val nameUnavailableReason: NetworkNameAvailabilityReason = NetworkNameAvailabilityReason.NONE,
+) {
+    fun resolvedDisplayName(): String = NetworkDisplayNameResolver.resolve(this)
+}
 
 data class InterfaceCounters(
     val interfaceName: String,
@@ -95,6 +100,7 @@ data class AppRuleRecord(
     val downloadLimitBps: Long? = null,
     val uploadLimitBps: Long? = null,
     val hotspotShieldBlocked: Boolean = false,
+    val quotaPeriod: String = "daily",
 )
 
 data class LiveAppTraffic(

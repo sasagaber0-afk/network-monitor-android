@@ -15,7 +15,10 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -27,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.myapps.networkmonitor.core.model.AppQuotaAction
 import com.myapps.networkmonitor.core.model.AppRuleRecord
 import com.myapps.networkmonitor.core.model.LiveAppTraffic
 import com.myapps.networkmonitor.core.model.SpeedFormatter
@@ -51,7 +55,17 @@ fun AppsAndVpnScreen(
     onRemoveBlockedDomain: (String) -> Unit,
     onToggleAppBlocked: (appId: String, displayName: String, blocked: Boolean) -> Unit,
     onSetAppLimit: (appId: String, displayName: String, limitBps: Long?) -> Unit,
+    onSetGlobalLimit: (Long?) -> Unit,
+    onSetAppQuota: (
+        appId: String,
+        displayName: String,
+        quotaMb: Long?,
+        period: String,
+        action: AppQuotaAction,
+        slowBps: Long?,
+    ) -> Unit,
 ) {
+    var quotaTarget by remember { mutableStateOf<MergedAppRow?>(null) }
     val unit = state.preferences.speedDisplayUnit
     val vpn = state.vpnSnapshot
     val mergedApps = remember(state.liveApps, state.appRules) {
@@ -112,6 +126,38 @@ fun AppsAndVpnScreen(
                                 label = { Text(mode.arabicLabel) },
                             )
                         }
+                    }
+                }
+            }
+        }
+
+        item {
+            Card {
+                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Global Speed Limiter (local VPN relay)", fontWeight = FontWeight.Bold)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf<Pair<String, Long?>>(
+                            "Off" to null,
+                            "256 KB/s" to 256_000L,
+                            "512 KB/s" to 512_000L,
+                            "1 MB/s" to 1_000_000L,
+                            "2 MB/s" to 2_000_000L,
+                        ).forEach { (label, bps) ->
+                            FilterChip(
+                                selected = vpn.globalSpeedLimitBps == bps,
+                                onClick = { onSetGlobalLimit(bps) },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                    if (vpn.isRunning && (vpn.globalSpeedLimitBps != null || vpn.packageRateLimitsBps.isNotEmpty() || vpn.blockedPackages.isNotEmpty())) {
+                        Text(
+                            "Relay ↓ ${SpeedFormatter.format(vpn.tunnelDownloadBps.toDouble(), unit)} • " +
+                                "↑ ${SpeedFormatter.format(vpn.tunnelUploadBps.toDouble(), unit)} • " +
+                                "TCP ${vpn.activeTcpFlows} / UDP ${vpn.activeUdpFlows} • QUIC drops ${vpn.quicDrops}" +
+                                (if (vpn.isDraining) " • Draining…" else ""),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                     }
                 }
             }
@@ -210,9 +256,65 @@ fun AppsAndVpnScreen(
                                 )
                             }
                         }
+                        row.rule?.quotaBytes?.let { qb ->
+                            Text(
+                                "Quota: ${qb / 1_048_576L} MB (${row.rule?.quotaPeriod})",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        OutlinedButton(onClick = { quotaTarget = row }) { Text("Set Quota") }
                     }
                 }
             }
         }
+    }
+
+    quotaTarget?.let { target ->
+        var mbText by remember(target.appId) {
+            mutableStateOf(target.rule?.quotaBytes?.let { (it / 1_048_576L).toString() }.orEmpty())
+        }
+        var monthly by remember(target.appId) { mutableStateOf(target.rule?.quotaPeriod == "monthly") }
+        AlertDialog(
+            onDismissRequest = { quotaTarget = null },
+            title = { Text("Quota: ${target.displayName}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = mbText,
+                        onValueChange = { mbText = it.filter { c -> c.isDigit() } },
+                        label = { Text("Quota (MB)") },
+                        singleLine = true,
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(selected = !monthly, onClick = { monthly = false }, label = { Text("Daily") })
+                        FilterChip(selected = monthly, onClick = { monthly = true }, label = { Text("Monthly") })
+                    }
+                    Text("When the quota is reached the app is blocked until the period resets.", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val mb = mbText.toLongOrNull()
+                    onSetAppQuota(
+                        target.appId,
+                        target.displayName,
+                        mb,
+                        if (monthly) "monthly" else "daily",
+                        AppQuotaAction.QUIT,
+                        null,
+                    )
+                    quotaTarget = null
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = {
+                        onSetAppQuota(target.appId, target.displayName, null, "daily", AppQuotaAction.NOTIFY, null)
+                        quotaTarget = null
+                    }) { Text("Clear") }
+                    TextButton(onClick = { quotaTarget = null }) { Text("Cancel") }
+                }
+            },
+        )
     }
 }

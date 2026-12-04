@@ -1,7 +1,10 @@
 package com.myapps.networkmonitor.ui
 
+import android.app.LocaleManager
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.os.LocaleList
 import android.util.Log
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
@@ -12,6 +15,7 @@ import com.myapps.networkmonitor.core.companion.VodafoneCompanionSyncClient
 import com.myapps.networkmonitor.core.database.NetworkDatabaseRepository
 import com.myapps.networkmonitor.core.database.PreferencesStore
 import com.myapps.networkmonitor.core.database.toModel
+import com.myapps.networkmonitor.core.model.AppQuotaAction
 import com.myapps.networkmonitor.core.model.AppRuleRecord
 import com.myapps.networkmonitor.core.model.BillingCycleCalculator
 import com.myapps.networkmonitor.core.model.CleanBrowsingPreset
@@ -35,6 +39,7 @@ import com.myapps.networkmonitor.core.router.RouterURLFilterEntry
 import com.myapps.networkmonitor.core.updater.AppUpdater
 import com.myapps.networkmonitor.core.updater.ReleaseManifest
 import com.myapps.networkmonitor.core.vodafone.CapturedWebEvent
+import com.myapps.networkmonitor.core.vodafone.VodafoneArabicMessageParser
 import com.myapps.networkmonitor.core.vodafone.VodafoneParsers
 import com.myapps.networkmonitor.core.vodafone.VodafoneQuotaSyncEngine
 import com.myapps.networkmonitor.core.vodafone.VodafoneShellAndCurl
@@ -76,6 +81,17 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { runtimeHub.ensureLoaded() }.onFailure { err ->
                 Log.w("MainViewModel", "Initial UI hydration warning: ${err.javaClass.simpleName}")
+            }
+            if (runtimeHub.uiState.value.activeNetwork == null) {
+                runCatching { networkIdentifier.refreshFromSystem() }.getOrNull()?.let { id ->
+                    val entity = runCatching { repository.db.networkDao().getById(id.fingerprintId) }.getOrNull()
+                    val resolved = if (entity?.userOverrideHotspot != null || entity?.userFriendlyName != null) {
+                        networkIdentifier.identifyCurrentNetwork(entity.userOverrideHotspot, entity.userFriendlyName) ?: id
+                    } else {
+                        id
+                    }
+                    runtimeHub.updateState { it.copy(activeNetwork = it.activeNetwork ?: resolved) }
+                }
             }
         }
     }
@@ -325,8 +341,32 @@ class MainViewModel @Inject constructor(
     // MARK: - Vodafone Actions
 
     fun importVodafoneCurls(rawInput: String) = viewModelScope.launch {
+        val trimmedInput = rawInput.trim()
+        if (trimmedInput.isEmpty()) return@launch setStatus("No cURL commands, URLs, or Vodafone SMS text found.")
+        val smsReply = if (!trimmedInput.contains("http", ignoreCase = true) &&
+            !trimmedInput.startsWith("curl", ignoreCase = true)
+        ) {
+            VodafoneArabicMessageParser.parse(trimmedInput)
+        } else {
+            null
+        }
+        if (smsReply != null) {
+            val nowSec = Instant.now().epochSecond
+            val cur = uiState.value.vodafoneState
+            val nextMeta = cur.metadata.copy(
+                remainingDataBytes = smsReply.totalEstimatedBytes,
+            ).sanitized()
+            val nextState = cur.copy(
+                metadata = nextMeta,
+                lastSyncAtEpochSec = nowSec,
+                lastStatus = "Imported Vodafone SMS (${smsReply.mb.toLong()} MB + ${smsReply.units.toLong()} units)",
+            )
+            runtimeHub.persistVodafoneState(nextState)
+            runtimeHub.updateState { it.copy(vodafoneEffectiveDataBytes = nextMeta.remainingDataBytes) }
+            return@launch setStatus("Imported Vodafone *365*0# SMS balance.")
+        }
         val blocks = VodafoneShellAndCurl.splitMultipleCurlCommands(rawInput)
-        if (blocks.isEmpty()) return@launch setStatus("No cURL commands or URLs found.")
+        if (blocks.isEmpty()) return@launch setStatus("No cURL commands, URLs, or Vodafone SMS text found.")
         val nowSec = Instant.now().epochSecond
         val current = uiState.value.vodafoneState
         var newMeta = current.metadata
@@ -544,6 +584,38 @@ class MainViewModel @Inject constructor(
         runtimeHub.updateState { it.copy(appRules = updated, vpnSnapshot = vpnController.snapshot.value) }
     }
 
+    fun setAppQuota(
+        packageName: String,
+        displayName: String = packageName,
+        quotaMb: Long?,
+        quotaPeriod: String = "daily",
+        action: AppQuotaAction = AppQuotaAction.PAUSE,
+        slowBps: Long? = null,
+    ) = viewModelScope.launch {
+        val existing = uiState.value.appRules.firstOrNull { it.appId == packageName }
+            ?: AppRuleRecord(appId = packageName, displayName = displayName)
+        val bytes = quotaMb?.takeIf { it > 0L }?.let { it * 1_048_576L }
+        val updatedRule = existing.copy(
+            displayName = displayName,
+            quotaBytes = bytes,
+            quotaPeriod = quotaPeriod,
+            quotaAction = action,
+            downloadLimitBps = if (bytes == null && existing.quotaBytes != null) null else (slowBps ?: existing.downloadLimitBps),
+            uploadLimitBps = if (bytes == null && existing.quotaBytes != null) null else (slowBps ?: existing.uploadLimitBps),
+            hotspotShieldBlocked = if (bytes == null) false else existing.hotspotShieldBlocked,
+        )
+        repository.saveAppRule(updatedRule)
+        val updated = repository.getAppRules()
+        vpnController.updateAppRules(updated)
+        runtimeHub.updateState { it.copy(appRules = updated, vpnSnapshot = vpnController.snapshot.value) }
+        setStatus(if (bytes != null) "Saved $quotaPeriod quota ($quotaMb MB) for $displayName." else "Cleared quota for $displayName.")
+    }
+
+    fun setGlobalSpeedLimit(limitBps: Long?) {
+        vpnController.setGlobalSpeedLimit(limitBps)
+        runtimeHub.updateState { it.copy(vpnSnapshot = vpnController.snapshot.value) }
+    }
+
     fun startOrStopVpn(start: Boolean): Intent? {
         if (!start) {
             vpnController.stopVpnService()
@@ -637,8 +709,23 @@ class MainViewModel @Inject constructor(
     fun setSpeedDisplayUnit(unit: SpeedDisplayUnit) = viewModelScope.launch { preferencesStore.setSpeedDisplayUnit(unit) }
     fun setTickerStyle(style: TickerDisplayStyle) = viewModelScope.launch { preferencesStore.setTickerStyle(style) }
     fun setContentMode(mode: MenuBarContentMode) = viewModelScope.launch { preferencesStore.setContentMode(mode) }
-    fun setLanguage(lang: String) = viewModelScope.launch { preferencesStore.setAppLanguage(lang) }
+    fun setLanguage(lang: String) = viewModelScope.launch {
+        preferencesStore.setAppLanguage(lang)
+        if (Build.VERSION.SDK_INT >= 33) {
+            runCatching {
+                val lm = context.getSystemService(LocaleManager::class.java)
+                lm?.applicationLocales = when (lang) {
+                    "en", "ar" -> LocaleList.forLanguageTags(lang)
+                    else -> LocaleList.getEmptyLocaleList()
+                }
+            }
+        }
+    }
+
     fun setLaunchAtBoot(enabled: Boolean) = viewModelScope.launch { preferencesStore.setLaunchAtBoot(enabled) }
+    fun setThemeMode(mode: String) = viewModelScope.launch { preferencesStore.setThemeMode(mode) }
+    fun setColorPalette(palette: String) = viewModelScope.launch { preferencesStore.setColorPalette(palette) }
+    fun setAmoledBlack(enabled: Boolean) = viewModelScope.launch { preferencesStore.setAmoledBlack(enabled) }
 
     fun checkForUpdate(forceRefresh: Boolean = true) = viewModelScope.launch {
         val res = appUpdater.checkForUpdate(forceRefresh)

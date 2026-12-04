@@ -46,6 +46,9 @@ data class UserPreferences(
     val hotspotShieldEnabled: Boolean = false,
     val appLanguage: String = "system", // system | en | ar | mixed
     val launchAtBootEnabled: Boolean = true,
+    val themeMode: String = "system", // system | dark | light
+    val colorPalette: String = "ocean", // ocean | emerald | sunset | violet | rose | gold | graphite | dynamic
+    val amoledBlack: Boolean = false,
 )
 
 @Singleton
@@ -59,6 +62,9 @@ class PreferencesStore @Inject constructor(
         val HOTSPOT_SHIELD = booleanPreferencesKey("hotspotShieldEnabled")
         val LANGUAGE = stringPreferencesKey("appLanguage")
         val LAUNCH_AT_BOOT = booleanPreferencesKey("launchAtBoot")
+        val THEME_MODE = stringPreferencesKey("themeMode")
+        val COLOR_PALETTE = stringPreferencesKey("colorPalette")
+        val AMOLED_BLACK = booleanPreferencesKey("amoledBlack")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data
@@ -77,6 +83,9 @@ class PreferencesStore @Inject constructor(
             hotspotShieldEnabled = prefs[Keys.HOTSPOT_SHIELD] ?: false,
             appLanguage = prefs[Keys.LANGUAGE] ?: "system",
             launchAtBootEnabled = prefs[Keys.LAUNCH_AT_BOOT] ?: true,
+            themeMode = prefs[Keys.THEME_MODE] ?: "system",
+            colorPalette = prefs[Keys.COLOR_PALETTE] ?: "ocean",
+            amoledBlack = prefs[Keys.AMOLED_BLACK] ?: false,
         )
     }
 
@@ -102,6 +111,18 @@ class PreferencesStore @Inject constructor(
 
     suspend fun setLaunchAtBoot(enabled: Boolean) {
         context.dataStore.edit { it[Keys.LAUNCH_AT_BOOT] = enabled }
+    }
+
+    suspend fun setThemeMode(mode: String) {
+        context.dataStore.edit { it[Keys.THEME_MODE] = mode }
+    }
+
+    suspend fun setColorPalette(palette: String) {
+        context.dataStore.edit { it[Keys.COLOR_PALETTE] = palette }
+    }
+
+    suspend fun setAmoledBlack(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AMOLED_BLACK] = enabled }
     }
 }
 

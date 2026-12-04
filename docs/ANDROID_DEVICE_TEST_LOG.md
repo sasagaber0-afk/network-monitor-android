@@ -7,7 +7,7 @@
 ## Device Profile (Verified via ADB)
 - **Phone Model / OEM:** `Xiaomi Redmi Note 14 (24117RN76G)`
 - **Android OS Version / API:** `Android 14 (SDK 34, HyperOS V816)`
-- **APK Version Verified:** `v1.0.2` full interactive E2E sweep passed on phone (`PID 30110`, zero crashes); upgrading to **`v1.0.3`** for live `setHotspotOverride` persistence fix & custom blocked-domain whitespace sanitization.
+- **APK Version Verified:** `v1.0.2` full interactive E2E sweep passed (`PID 30110`), `v1.0.3` signed APK installed cleanly (`versionCode=1000300`, `PID 22016`, 0 fatal logcat errors); upgrading to **`v1.0.4`** for Phase 1.5 accurate SSID resolution (`Sasa gaber`) & Phase 1.6 `DataGuard` integrations.
 
 ## Mandatory Physical Device Verification Checklist
 
@@ -39,4 +39,5 @@
 | 2026-12-04 | `v1.0.0` | Xiaomi 24117RN76G + 2nd Phone | User / ADB `logcat` | **FAILED (P0 Post-Splash Crash):** Confirmed `SQLiteException` (`Queries can be performed using SQLiteDatabase query or rawQuery methods only`) at `DatabaseEngine.kt:392`. |
 | 2026-12-04 | `v1.0.1` | Xiaomi Redmi Note 14 (`24117RN76G`, API 34) | ADB Live Test + User | **PARTIAL PASS / P0 WEBVIEW BUG CAUGHT:** In-place upgrade, cold start (`701ms`), `force-stop` relaunch (`networks=1` WAL persisted), runtime permissions + `GET_USAGE_STATS`, `NetworkMonitorService` (`id=1001`), and `NetworkMonitorVpnService` (`id=1002`) all passed. Live tap on **WebView Portal Login** caught missing `NavHost` destination `isp_web_login` (`17:06:09`). Automated `adb input` blocked by MIUI (`INJECT_EVENTS` / lockscreen). |
 | 2026-12-04 | `v1.0.2` | Xiaomi Redmi Note 14 (`24117RN76G`, API 34) | ADB Interactive E2E | **PASS WITH 2 MINOR BUGS:** Cold launch (`1043ms`), `WebView Portal Login` (`isp_web_login` fixed!), `Apps & VPN` (`72` apps, proxy, Guard Mode, per-app throttle, domain chip), `Router` all 6 tabs + `Verify Live DNS` + Reboot `Cancel`, `Quality` Public IP (`41.69.129.223`) + SpeedTest (`1.3 MB/s ↓ / 382.8 KB/s ↑`), `Analytics` chart/`100 GB` forecast/`Backup SQLite`, and `Settings` RTL + OTA check all passed (`PID 30110`, 0 FATALs). Caught `setHotspotOverride` live UI staleness and domain whitespace auto-space from Gboard. |
-| 2026-12-04 | `v1.0.3` | Xiaomi Redmi Note 14 (`24117RN76G`, API 34) | Pending CI & ADB Install | Fixing `setHotspotOverride` active UI propagation across 1Hz ticks and stripping whitespace in `addCustomBlockedDomain`. |
+| 2026-12-04 | `v1.0.3` | Xiaomi Redmi Note 14 (`24117RN76G`, API 34) | ADB Install Check | **INSTALLED & RUNNING (`PID 22016`):** Signed `v1.0.3` APK verified (`75e13613...`), installed cleanly over `v1.0.2` (`versionCode=1000300`, 0 fatal errors). Also surfaced Android 12+ synchronous `transportInfo` SSID redaction (`wlan0` shown instead of `Sasa gaber`), driving Phase 1.5. |
+| 2026-12-04 | `v1.0.4` | Xiaomi Redmi Note 14 (`24117RN76G`, API 34) | Pending CI & ADB Install | Phase 1.5 (`Sasa gaber` SSID fix across all surfaces) & Phase 1.6 (`DataGuard` relay, quotas, themes, RTL digits, setup checklist, QS Tile). |

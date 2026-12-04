@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
 import androidx.room.withTransaction
 import androidx.sqlite.db.SimpleSQLiteQuery
 import androidx.sqlite.db.SupportSQLiteDatabase
@@ -14,10 +15,12 @@ import com.myapps.networkmonitor.core.model.AppQuotaAction
 import com.myapps.networkmonitor.core.model.AppRuleRecord
 import com.myapps.networkmonitor.core.model.BillingCycleCalculator
 import com.myapps.networkmonitor.core.model.HotspotConfidence
+import com.myapps.networkmonitor.core.model.NetworkDisplayNameResolver
 import com.myapps.networkmonitor.core.model.NetworkIdentity
 import com.myapps.networkmonitor.core.model.NetworkTransportType
 import com.myapps.networkmonitor.core.model.RouterDevicePolicyRecord
 import com.myapps.networkmonitor.core.model.RouterScheduleMode
+import com.myapps.networkmonitor.core.model.SsidSanitizer
 import com.myapps.networkmonitor.core.model.VodafoneAccountState
 import com.myapps.networkmonitor.core.security.SecretVault
 import com.myapps.networkmonitor.core.security.TinkSecretVault
@@ -47,7 +50,7 @@ import javax.inject.Singleton
         RouterDevicePolicyEntity::class,
         RouterPerDeviceSiteBlockEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = true,
 )
 abstract class UsageStoreDatabase : RoomDatabase() {
@@ -62,6 +65,12 @@ abstract class UsageStoreDatabase : RoomDatabase() {
 
     companion object {
         const val DB_NAME = "UsageStore.sqlite"
+
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE app_rules ADD COLUMN quota_period TEXT NOT NULL DEFAULT 'daily'")
+            }
+        }
     }
 }
 
@@ -162,7 +171,7 @@ class NetworkDatabaseRepository(
         db.networkDao().upsertPreservingOverrides(
             NetworkEntity(
                 id = identity.fingerprintId,
-                ssid = identity.ssid,
+                ssid = if (identity.transportType == NetworkTransportType.WIFI) SsidSanitizer.sanitize(identity.ssid) else null,
                 bssid = identity.gatewayMac,
                 gatewayMac = identity.gatewayMac,
                 gatewayIp = identity.gatewayIp,
@@ -262,7 +271,12 @@ class NetworkDatabaseRepository(
         for (n in networks) {
             val cycleStart = BillingCycleCalculator.cycleStartEpochSec(nowEpochSec, n.billingCycleDay)
             val cycleUsage = db.usageHourlyDao().sumSince(n.id, cycleStart)
-            val name = n.userFriendlyName ?: n.ssid ?: n.interfaceName
+            val name = NetworkDisplayNameResolver.resolveForStored(
+                userFriendlyName = n.userFriendlyName,
+                ssid = n.ssid,
+                transportWireValue = n.transportType,
+                isHotspot = n.isHotspot,
+            )
             val overrideStr = when (n.userOverrideHotspot) {
                 true -> "true"
                 false -> "false"
@@ -319,6 +333,7 @@ class NetworkDatabaseRepository(
                 downloadLimitBps = rule.downloadLimitBps,
                 uploadLimitBps = rule.uploadLimitBps,
                 hotspotShieldBlocked = rule.hotspotShieldBlocked,
+                quotaPeriod = rule.quotaPeriod,
             )
         )
     }
@@ -385,6 +400,7 @@ fun AppRuleEntity.toModel(): AppRuleRecord = AppRuleRecord(
     downloadLimitBps = downloadLimitBps,
     uploadLimitBps = uploadLimitBps,
     hotspotShieldBlocked = hotspotShieldBlocked,
+    quotaPeriod = quotaPeriod,
 )
 
 fun RouterDevicePolicyEntity.toModel(): RouterDevicePolicyRecord = RouterDevicePolicyRecord(
@@ -412,20 +428,23 @@ fun RouterDevicePolicyEntity.toModel(): RouterDevicePolicyRecord = RouterDeviceP
     autoBlockedReason = autoBlockedReason,
 )
 
-fun NetworkEntity.toIdentity(): NetworkIdentity = NetworkIdentity(
-    fingerprintId = id,
-    gatewayMac = gatewayMac,
-    gatewayIp = gatewayIp,
-    subnetCidr = subnetCidr,
-    interfaceName = interfaceName,
-    transportType = NetworkTransportType.entries.firstOrNull { it.wireValue == transportType } ?: NetworkTransportType.OTHER,
-    ssid = ssid,
-    isHotspot = isHotspot,
-    confidence = HotspotConfidence.entries.firstOrNull { it.wireValue == confidence } ?: HotspotConfidence.UNMETERED,
-    score = 0,
-    userFriendlyName = userFriendlyName,
-    userOverrideHotspot = userOverrideHotspot,
-)
+    val transport = NetworkTransportType.entries.firstOrNull { it.wireValue == transportType } ?: NetworkTransportType.OTHER
+    val base = NetworkIdentity(
+        fingerprintId = id,
+        gatewayMac = gatewayMac,
+        gatewayIp = gatewayIp,
+        subnetCidr = subnetCidr,
+        interfaceName = interfaceName,
+        transportType = transport,
+        ssid = if (transport == NetworkTransportType.WIFI) SsidSanitizer.sanitize(ssid) else null,
+        isHotspot = isHotspot,
+        confidence = HotspotConfidence.entries.firstOrNull { it.wireValue == confidence } ?: HotspotConfidence.UNMETERED,
+        score = 0,
+        userFriendlyName = userFriendlyName,
+        userOverrideHotspot = userOverrideHotspot,
+    )
+    return base.copy(displayName = NetworkDisplayNameResolver.resolve(base))
+}
 
 object CsvExporter {
     fun escape(value: String): String {
@@ -450,6 +469,7 @@ object DatabaseModule {
         }
         return Room.databaseBuilder(context, UsageStoreDatabase::class.java, UsageStoreDatabase.DB_NAME)
             .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
+            .addMigrations(UsageStoreDatabase.MIGRATION_1_2)
             .addCallback(object : RoomDatabase.Callback() {
                 override fun onOpen(db: SupportSQLiteDatabase) {
                     super.onOpen(db)

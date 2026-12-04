@@ -1,33 +1,46 @@
 package com.myapps.networkmonitor.core.monitoring
 
+import android.Manifest
 import android.app.AppOpsManager
 import android.app.usage.NetworkStats
 import android.app.usage.NetworkStatsManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.TrafficStats
+import android.net.wifi.SupplicantState
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Process
 import android.os.SystemClock
+import android.provider.Settings
+import android.telephony.TelephonyManager
+import androidx.core.content.ContextCompat
 import com.myapps.networkmonitor.core.model.HotspotClassifier
 import com.myapps.networkmonitor.core.model.HotspotEnvironmentSnapshot
 import com.myapps.networkmonitor.core.model.InterfaceCounters
 import com.myapps.networkmonitor.core.model.LiveAppTraffic
+import com.myapps.networkmonitor.core.model.NetworkDisplayNameResolver
 import com.myapps.networkmonitor.core.model.NetworkFingerprintCalculator
 import com.myapps.networkmonitor.core.model.NetworkIdentity
+import com.myapps.networkmonitor.core.model.NetworkNameAvailabilityReason
 import com.myapps.networkmonitor.core.model.NetworkTransportType
 import com.myapps.networkmonitor.core.model.PrivateIpGuard
+import com.myapps.networkmonitor.core.model.SsidSanitizer
 import com.myapps.networkmonitor.core.model.SubnetCalculator
 import com.myapps.networkmonitor.core.model.TrafficRateCalculator
 import com.myapps.networkmonitor.core.model.TrafficTick
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -39,6 +52,7 @@ import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.URI
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -54,7 +68,17 @@ data class ResolvedRoute(
     val ssid: String?,
     val bssid: String?,
     val physicalNetwork: Network?,
+    val carrierName: String? = null,
+    val networkHandle: Long? = null,
+    val nameUnavailableReason: NetworkNameAvailabilityReason = NetworkNameAvailabilityReason.NONE,
 )
+
+interface RouteIdentitySource {
+    val connectivityVersion: StateFlow<Long>
+    fun resolveCurrentRoute(): ResolvedRoute?
+    fun isLocationServicesEnabled(): Boolean
+    fun hasLocationPermissionForSsid(): Boolean
+}
 
 @Singleton
 class AndroidTrafficMonitor @Inject constructor() {
@@ -91,13 +115,109 @@ class AndroidTrafficMonitor @Inject constructor() {
 @Singleton
 class AndroidRouteResolver @Inject constructor(
     @ApplicationContext private val context: Context,
-) {
+) : RouteIdentitySource {
     private val cm: ConnectivityManager? =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     private val wifiManager: WifiManager? =
         context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    private val telephonyManager: TelephonyManager? =
+        context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+    private val locationManager: LocationManager? =
+        context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
 
-    fun resolveCurrentRoute(): ResolvedRoute? {
+    private val wifiInfoByHandle = ConcurrentHashMap<Long, WifiInfo>()
+    private val _connectivityVersion = MutableStateFlow(0L)
+    override val connectivityVersion: StateFlow<Long> = _connectivityVersion.asStateFlow()
+
+    init {
+        registerReactiveCallbacks()
+    }
+
+    private fun handleAvailable(network: Network) {
+        runCatching { cm?.getNetworkCapabilities(network) }.getOrNull()?.let { caps ->
+            cacheCapabilitiesWifiInfo(network, caps)
+        }
+        bumpConnectivityVersion()
+    }
+
+    private fun handleLost(network: Network) {
+        val handle = runCatching { network.networkHandle }.getOrNull()
+        if (handle != null) wifiInfoByHandle.remove(handle)
+        bumpConnectivityVersion()
+    }
+
+    @androidx.annotation.RequiresApi(31)
+    private inner class LocationAwareCallback :
+        ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
+        override fun onAvailable(network: Network) = handleAvailable(network)
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            cacheCapabilitiesWifiInfo(network, caps)
+            bumpConnectivityVersion()
+        }
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = bumpConnectivityVersion()
+        override fun onLost(network: Network) = handleLost(network)
+        override fun onUnavailable() = bumpConnectivityVersion()
+    }
+
+    private inner class LegacyCallback : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = handleAvailable(network)
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            cacheCapabilitiesWifiInfo(network, caps)
+            bumpConnectivityVersion()
+        }
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = bumpConnectivityVersion()
+        override fun onLost(network: Network) = handleLost(network)
+        override fun onUnavailable() = bumpConnectivityVersion()
+    }
+
+    private fun buildNetworkCallback(): ConnectivityManager.NetworkCallback =
+        if (Build.VERSION.SDK_INT >= 31) LocationAwareCallback() else LegacyCallback()
+
+    private fun registerReactiveCallbacks() {
+        val connectivity = cm ?: return
+        runCatching { connectivity.registerDefaultNetworkCallback(buildNetworkCallback()) }
+        runCatching {
+            val wifiReq = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            connectivity.registerNetworkCallback(wifiReq, buildNetworkCallback())
+        }
+    }
+
+    private fun cacheCapabilitiesWifiInfo(network: Network, caps: NetworkCapabilities) {
+        val handle = runCatching { network.networkHandle }.getOrNull() ?: return
+        if (Build.VERSION.SDK_INT >= 29 && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+            val info = caps.transportInfo as? WifiInfo
+            if (info != null) {
+                wifiInfoByHandle[handle] = info
+            }
+        } else {
+            wifiInfoByHandle.remove(handle)
+        }
+    }
+
+    private fun bumpConnectivityVersion() {
+        _connectivityVersion.value = _connectivityVersion.value + 1L
+    }
+
+    @Suppress("DEPRECATION")
+    override fun isLocationServicesEnabled(): Boolean {
+        val lm = locationManager
+        return if (Build.VERSION.SDK_INT >= 28) {
+            runCatching { lm?.isLocationEnabled }.getOrNull() ?: true
+        } else {
+            val mode = runCatching {
+                Settings.Secure.getInt(context.contentResolver, Settings.Secure.LOCATION_MODE)
+            }.getOrDefault(Settings.Secure.LOCATION_MODE_OFF)
+            mode != Settings.Secure.LOCATION_MODE_OFF
+        }
+    }
+
+    override fun hasLocationPermissionForSsid(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+
+    override fun resolveCurrentRoute(): ResolvedRoute? {
         val connectivity = cm ?: return null
         val activeNetwork = runCatching { connectivity.activeNetwork }.getOrNull() ?: return null
         val activeCaps = runCatching { connectivity.getNetworkCapabilities(activeNetwork) }.getOrNull() ?: return null
@@ -151,7 +271,13 @@ class AndroidRouteResolver @Inject constructor(
             else -> NetworkTransportType.OTHER
         }
 
-        val (ssid, bssid) = readWifiMetadata(targetCaps, transport)
+        val handle = runCatching { targetNetwork.networkHandle }.getOrNull()
+        val (ssid, bssid, reason) = readWifiMetadata(handle, targetCaps, transport)
+        val carrierName = if (transport == NetworkTransportType.CELLULAR) {
+            readCarrierName()
+        } else {
+            null
+        }
         val isMetered = !targetCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
         val isConstrained = !targetCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED) &&
             isMetered && transport == NetworkTransportType.CELLULAR
@@ -168,23 +294,60 @@ class AndroidRouteResolver @Inject constructor(
             ssid = ssid,
             bssid = bssid,
             physicalNetwork = targetNetwork,
+            carrierName = carrierName,
+            networkHandle = handle,
+            nameUnavailableReason = reason,
         )
     }
 
+    private fun readCarrierName(): String? {
+        val rawOp = runCatching { telephonyManager?.networkOperatorName }.getOrNull()
+        val cleanOp = SsidSanitizer.sanitizeCarrierName(rawOp)
+        if (cleanOp != null) return cleanOp
+        val rawSim = runCatching { telephonyManager?.simOperatorName }.getOrNull()
+        return SsidSanitizer.sanitizeCarrierName(rawSim)
+    }
+
     @Suppress("DEPRECATION")
-    private fun readWifiMetadata(caps: NetworkCapabilities, transport: NetworkTransportType): Pair<String?, String?> {
-        if (transport != NetworkTransportType.WIFI) return null to null
-        val info: WifiInfo? = if (Build.VERSION.SDK_INT >= 29 && caps.transportInfo is WifiInfo) {
+    private fun readWifiMetadata(
+        networkHandle: Long?,
+        caps: NetworkCapabilities,
+        transport: NetworkTransportType,
+    ): Triple<String?, String?, NetworkNameAvailabilityReason> {
+        if (transport != NetworkTransportType.WIFI) {
+            return Triple(null, null, NetworkNameAvailabilityReason.NONE)
+        }
+        val callbackInfo = networkHandle?.let { wifiInfoByHandle[it] }
+        val directInfo = if (Build.VERSION.SDK_INT >= 29 && caps.transportInfo is WifiInfo) {
             caps.transportInfo as WifiInfo
         } else {
-            runCatching { wifiManager?.connectionInfo }.getOrNull()
+            null
         }
-        val rawSsid = info?.ssid?.trim()?.removePrefix("\"")?.removeSuffix("\"")
-        val cleanSsid = rawSsid?.takeIf {
-            it.isNotEmpty() && !it.equals("<unknown ssid>", true) && !it.equals("<redacted>", true)
+        val hasPerm = hasLocationPermissionForSsid()
+        val locEnabled = isLocationServicesEnabled()
+
+        var cleanSsid = SsidSanitizer.sanitize(callbackInfo?.ssid)
+            ?: SsidSanitizer.sanitize(directInfo?.ssid)
+        var rawBssid = callbackInfo?.bssid ?: directInfo?.bssid
+
+        if (cleanSsid == null && hasPerm && locEnabled) {
+            val mgrInfo = runCatching { wifiManager?.connectionInfo }.getOrNull()
+            if (mgrInfo != null && (mgrInfo.supplicantState == SupplicantState.COMPLETED || mgrInfo.networkId >= 0)) {
+                cleanSsid = SsidSanitizer.sanitize(mgrInfo.ssid)
+                if (rawBssid.isNullOrBlank() || rawBssid == "02:00:00:00:00:00") {
+                    rawBssid = mgrInfo.bssid
+                }
+            }
         }
-        val cleanBssid = info?.bssid?.takeIf { it.isNotBlank() && it != "02:00:00:00:00:00" }
-        return cleanSsid to cleanBssid
+
+        val cleanBssid = rawBssid?.takeIf { it.isNotBlank() && it != "02:00:00:00:00:00" }
+        val reason = when {
+            cleanSsid != null -> NetworkNameAvailabilityReason.NONE
+            !hasPerm -> NetworkNameAvailabilityReason.PERMISSION_DENIED
+            !locEnabled -> NetworkNameAvailabilityReason.LOCATION_SERVICES_DISABLED
+            else -> NetworkNameAvailabilityReason.SYSTEM_REDACTED
+        }
+        return Triple(cleanSsid, cleanBssid, reason)
     }
 
     fun readActiveDnsServers(network: Network? = null): List<String> {
@@ -197,21 +360,36 @@ class AndroidRouteResolver @Inject constructor(
 }
 
 @Singleton
-class AndroidNetworkIdentifier @Inject constructor(
-    private val routeResolver: AndroidRouteResolver,
+class AndroidNetworkIdentifier constructor(
+    private val routeSource: RouteIdentitySource,
 ) {
+    @Inject
+    constructor(routeResolver: AndroidRouteResolver) : this(routeResolver as RouteIdentitySource)
+
     private val classifier = HotspotClassifier()
-    private val bssidToSsidCache = mutableMapOf<String, String>()
+    private val _currentIdentity = MutableStateFlow<NetworkIdentity?>(null)
+    val currentIdentity: StateFlow<NetworkIdentity?> = _currentIdentity.asStateFlow()
+
+    fun refreshFromSystem(
+        userOverrideHotspot: Boolean? = null,
+        userFriendlyName: String? = null,
+    ): NetworkIdentity? = identifyCurrentNetwork(userOverrideHotspot, userFriendlyName)
 
     fun identifyCurrentNetwork(
         userOverrideHotspot: Boolean? = null,
         userFriendlyName: String? = null,
     ): NetworkIdentity? {
-        val route = routeResolver.resolveCurrentRoute() ?: return null
-        if (!route.bssid.isNullOrBlank() && !route.ssid.isNullOrBlank()) {
-            bssidToSsidCache[route.bssid] = route.ssid
+        val route = routeSource.resolveCurrentRoute()
+        if (route == null) {
+            _currentIdentity.value = null
+            return null
         }
-        val resolvedSsid = route.ssid ?: route.bssid?.let { bssidToSsidCache[it] }
+
+        val sanitizedSsid = if (route.transportType == NetworkTransportType.WIFI) {
+            SsidSanitizer.sanitize(route.ssid)
+        } else {
+            null
+        }
 
         val fingerprint = NetworkFingerprintCalculator.computeFingerprint(
             gatewayMacOrBssid = route.bssid ?: route.gatewayIp,
@@ -230,26 +408,31 @@ class AndroidNetworkIdentifier @Inject constructor(
                 isCellular = route.transportType == NetworkTransportType.CELLULAR,
                 gatewayIp = route.gatewayIp,
                 subnetCidr = route.subnetCidr,
-                ssid = resolvedSsid,
+                ssid = sanitizedSsid,
                 userOverride = userOverrideHotspot,
             )
         )
 
-        return NetworkIdentity(
+        val baseIdentity = NetworkIdentity(
             fingerprintId = fingerprint,
             gatewayMac = route.bssid,
             gatewayIp = route.gatewayIp,
             subnetCidr = route.subnetCidr,
             interfaceName = route.interfaceName,
             transportType = classification.transportType,
-            ssid = resolvedSsid,
+            ssid = sanitizedSsid,
+            carrierName = SsidSanitizer.sanitizeCarrierName(route.carrierName),
             isHotspot = classification.isHotspot,
             confidence = classification.confidence,
             score = classification.score,
             detectionReasons = classification.reasons,
             userFriendlyName = userFriendlyName,
             userOverrideHotspot = userOverrideHotspot,
+            nameUnavailableReason = route.nameUnavailableReason,
         )
+        val resolved = baseIdentity.copy(displayName = NetworkDisplayNameResolver.resolve(baseIdentity))
+        _currentIdentity.value = resolved
+        return resolved
     }
 }
 

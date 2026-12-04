@@ -2,8 +2,8 @@
 
 **Last Updated:** 2026-12-04  
 **Repository:** `https://github.com/sasagaber0-afk/network-monitor-android`  
-**Current Execution Wave:** **Release `v1.0.3` — Fixing Live E2E Findings from Xiaomi Redmi Note 14**  
-**Current Target Release Version:** `v1.0.3` (`versionCode = 1000300`; `v1.0.0`–`v1.0.2` remain preserved)
+**Current Execution Wave:** **Release `v1.0.4` — Phase 1.5 (Accurate Network Name) & Phase 1.6 (Legacy `DataGuard` Integration)**  
+**Current Target Release Version:** `v1.0.4` (`versionCode = 1000400`; `v1.0.0`–`v1.0.3` remain preserved)
 
 ---
 
@@ -20,7 +20,8 @@
 - [x] **`v1.0.1` Cold-Start P0 Fix & Physical-Device Confirmation (Redmi Note 14):** Confirmed `v1.0.0` crash stack trace via `adb logcat`; verified `v1.0.1` clean cold start, SQLite WAL persistence across `force-stop` relaunch, permission grants, live ticker notification (`nm_live_ticker`), and local VPN service (`nm_vpn_guard`) on `Xiaomi 24117RN76G` (Android 14).
 - [x] **`v1.0.2` Live QA Defect Remediation:** Fixed P0 `Routes.ISP_WEB_LOGIN` missing `NavHost` destination crash captured in live phone logcat (`17:06:09`), hardened `IspWebLoginScreen` JS bridge & `MainViewModel` async/export/sync error handling, and fixed switch-row wrapping across Compose screens.
 - [x] **Signed Release `v1.0.2` & Full Interactive E2E Sweep:** Published `v1.0.2` (`2363946`), verified in-place `install -r` (`1043ms` launch) and full multi-tab E2E sweep across `Overview`, `Apps & VPN`, `Router`, `Vodafone` + `WebView Portal Login`, `Quality`, `Analytics`, and `Settings` (`PID 30110`, zero crashes).
-- [ ] **Release `v1.0.3` & Final Verification:** Propagate `setHotspotOverride` into active UI state across `NetworkMonitorService` ticks, sanitize custom blocked-domain whitespace, verify CI + signed release, and re-verify on Redmi Note 14.
+- [x] **Release `v1.0.3`:** Propagated `setHotspotOverride` into active UI state across `NetworkMonitorService` ticks and sanitized custom blocked-domain whitespace; published signed release (`9ad3b25`) and installed on Redmi Note 14 (`PID 22016`).
+- [ ] **Phase 1.5 & 1.6 (`v1.0.4`):** Single centralized `NetworkIdentity` SSID resolver (API 31+ `FLAG_INCLUDE_LOCATION_INFO` callback) eliminating `wlan0` fallback across Overview, Analytics, Notifications, CSV & Widget + integrated `DataGuard` user-space IPv4/UDP relay & token-bucket shaper, Drain Mode, Daily/Monthly `AppQuotaEvaluator` (`Room MIGRATION_1_2`), Vodafone Arabic SMS parser, 7 Material 3 themes + AMOLED, `DigitsFormatter` + API 33+ `LocaleManager`, `SetupPermissionsScreen`, and `VpnConsentActivity` Quick Settings Tile trampoline (`docs/LEGACY_INTEGRATION_REPORT.md`).
 
 ---
 

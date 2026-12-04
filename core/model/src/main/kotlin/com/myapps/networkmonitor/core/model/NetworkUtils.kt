@@ -125,59 +125,27 @@ object NetworkDisplayNameFormatter {
         gatewayIp: String?,
         gatewayMac: String?,
         isHotspot: Boolean,
+        carrierName: String? = null,
     ): String {
-        val custom = friendlyName?.trim()
-        if (!custom.isNullOrEmpty()) return custom
-
-        if (transportType == NetworkTransportType.WIFI) {
-            val rawSsid = ssid?.trim()?.removePrefix("\"")?.removeSuffix("\"")
-            if (!rawSsid.isNullOrEmpty()) {
-                val lower = rawSsid.lowercase(Locale.US)
-                if (lower != "<redacted>" && lower != "<ssid redacted>" && lower != "<unknown ssid>") {
-                    return rawSsid
-                }
-            }
-        }
-
-        val base = if (isHotspot) {
-            when (transportType) {
-                NetworkTransportType.USB_TETHERED -> "USB Hotspot"
-                NetworkTransportType.BLUETOOTH_PAN -> "Bluetooth Hotspot"
-                else -> "Personal Hotspot"
-            }
-        } else {
-            when (transportType) {
-                NetworkTransportType.WIFI -> "Wi-Fi"
-                NetworkTransportType.ETHERNET -> "Ethernet"
-                NetworkTransportType.USB_TETHERED -> "USB Network"
-                NetworkTransportType.BLUETOOTH_PAN -> "Bluetooth PAN"
-                NetworkTransportType.CELLULAR -> "Mobile Data"
-                NetworkTransportType.OTHER -> "Network $interfaceName"
-            }
-        }
-
-        val macSuffix = gatewayMac?.trim()?.takeIf { it.isNotEmpty() }?.let { mac ->
-            val octets = mac.split(':')
-            if (octets.size >= 2) octets.takeLast(2).joinToString(":") else mac
-        }
-        val cleanIp = gatewayIp?.trim()?.takeIf { it.isNotEmpty() }
-        return when {
-            cleanIp != null && macSuffix != null -> "$base ($cleanIp • $macSuffix)"
-            cleanIp != null -> "$base ($cleanIp)"
-            macSuffix != null -> "$base ($macSuffix)"
-            else -> "$base ($interfaceName)"
-        }
+        val base = NetworkDisplayNameResolver.resolve(
+            NetworkIdentity(
+                fingerprintId = "",
+                gatewayMac = gatewayMac,
+                gatewayIp = gatewayIp,
+                interfaceName = interfaceName,
+                transportType = transportType,
+                ssid = ssid,
+                carrierName = carrierName,
+                isHotspot = isHotspot,
+                confidence = HotspotConfidence.UNMETERED,
+                score = 0,
+                userFriendlyName = friendlyName,
+            )
+        )
+        return base
     }
 
-    fun format(identity: NetworkIdentity): String = format(
-        friendlyName = identity.userFriendlyName,
-        ssid = identity.ssid,
-        transportType = identity.transportType,
-        interfaceName = identity.interfaceName,
-        gatewayIp = identity.gatewayIp,
-        gatewayMac = identity.gatewayMac,
-        isHotspot = identity.isHotspot,
-    )
+    fun format(identity: NetworkIdentity): String = NetworkDisplayNameResolver.resolve(identity)
 }
 
 /**

@@ -52,6 +52,7 @@ import com.myapps.networkmonitor.ui.screens.OverviewScreen
 import com.myapps.networkmonitor.ui.screens.QualityScreen
 import com.myapps.networkmonitor.ui.screens.RouterScreen
 import com.myapps.networkmonitor.ui.screens.SettingsScreen
+import com.myapps.networkmonitor.ui.screens.SetupPermissionsScreen
 import com.myapps.networkmonitor.ui.screens.VodafoneScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -65,6 +66,7 @@ private object Routes {
     const val ANALYTICS = "analytics"
     const val SETTINGS = "settings"
     const val ISP_WEB_LOGIN = "isp_web_login"
+    const val SETUP = "setup"
 }
 
 internal val ALL_APP_ROUTES = listOf(
@@ -76,6 +78,7 @@ internal val ALL_APP_ROUTES = listOf(
     Routes.ANALYTICS,
     Routes.SETTINGS,
     Routes.ISP_WEB_LOGIN,
+    Routes.SETUP,
 )
 
 private data class BottomTab(val route: String, val label: String, val icon: ImageVector)
@@ -151,12 +154,13 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
                                 when (currentRoute) {
                                     Routes.ANALYTICS -> "Usage Analytics & Export"
                                     Routes.SETTINGS -> "Settings & Updates"
+                                    Routes.SETUP -> "Permissions & Setup"
                                     else -> "NetworkMonitor"
                                 }
                             )
                         },
                         navigationIcon = {
-                            if (currentRoute == Routes.ANALYTICS || currentRoute == Routes.SETTINGS) {
+                            if (currentRoute == Routes.ANALYTICS || currentRoute == Routes.SETTINGS || currentRoute == Routes.SETUP) {
                                 IconButton(onClick = { navController.popBackStack() }) {
                                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                                 }
@@ -219,6 +223,7 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
                             }.toTypedArray()
                             runCatching { permLauncher.launch(reqs) }
                         },
+                        onOpenSetup = { navController.navigate(Routes.SETUP) { launchSingleTop = true } },
                         onToggleHotspotOverride = viewModel::setHotspotOverride,
                         onOpenVodafoneTab = {
                             navController.navigate(Routes.VODAFONE) {
@@ -252,6 +257,10 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
                         },
                         onSetAppLimit = { pkg, label, capBps ->
                             viewModel.setAppBandwidthLimit(pkg, label, capBps)
+                        },
+                        onSetGlobalLimit = viewModel::setGlobalSpeedLimit,
+                        onSetAppQuota = { pkg, label, mb, period, action, slow ->
+                            viewModel.setAppQuota(pkg, label, mb, period, action, slow)
                         },
                     )
                 }
@@ -329,6 +338,10 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
                         onSetContentMode = viewModel::setContentMode,
                         onSetLanguage = viewModel::setLanguage,
                         onSetLaunchAtBoot = viewModel::setLaunchAtBoot,
+                        onSetThemeMode = viewModel::setThemeMode,
+                        onSetPalette = viewModel::setColorPalette,
+                        onSetAmoled = viewModel::setAmoledBlack,
+                        onOpenSetup = { navController.navigate(Routes.SETUP) { launchSingleTop = true } },
                         onStopMonitoring = viewModel::stopMonitoringService,
                         onCheckUpdate = { viewModel.checkForUpdate(forceRefresh = true) },
                         onDownloadInstallUpdate = { manifest ->
@@ -344,6 +357,24 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
                                     }
                                 }
                             }
+                        },
+                    )
+                }
+                composable(Routes.SETUP) {
+                    SetupPermissionsScreen(
+                        state = state,
+                        onRequestRuntimePermissions = {
+                            val reqs = buildList {
+                                if (Build.VERSION.SDK_INT >= 33) {
+                                    add(Manifest.permission.POST_NOTIFICATIONS)
+                                    add(Manifest.permission.NEARBY_WIFI_DEVICES)
+                                }
+                                add(Manifest.permission.ACCESS_FINE_LOCATION)
+                            }.toTypedArray()
+                            runCatching { permLauncher.launch(reqs) }
+                        },
+                        onRequestVpnConsent = {
+                            viewModel.startOrStopVpn(true)?.let { runCatching { vpnPrepareLauncher.launch(it) } }
                         },
                     )
                 }

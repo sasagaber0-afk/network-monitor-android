@@ -9,6 +9,9 @@
     <string name="action_analytics">التحليلات</string>
     <string name="action_settings">الإعدادات</string>
     <string name="action_back">رجوع</string>
+    <string name="title_usage_analytics">التحليلات والتصدير</string>
+    <string name="title_settings_updates">الإعدادات والتحديثات</string>
+    <string name="title_setup_permissions">الأذونات وإعداد التشغيل</string>
     <string name="service_channel_live">مؤشر السرعة الحي</string>
     <string name="service_channel_quota">تنبيهات الباقة</string>
     <string name="service_channel_guard">تنبيهات حماية فودافون</string>
@@ -16,4 +19,16 @@
     <string name="widget_title">أنا فودافون والسرعة</string>
     <string name="vpn_guard_title">جدار الحماية المحلي (VPN)</string>
     <string name="isp_webview_title">تسجيل دخول أنا فودافون</string>
+    <string name="network_wifi_unavailable">واي فاي — الاسم غير متاح</string>
+    <string name="network_hotspot_unavailable">نقطة اتصال — الاسم غير متاح</string>
+    <string name="network_mobile_data">بيانات الهاتف</string>
+    <string name="network_ethernet">كابل شبكة (إيثرنت)</string>
+    <string name="setup_open_button">الأذونات وإعداد البطارية</string>
+    <string name="setup_restricted_title">ملاحظة تثبيت أندرويد 13+</string>
+    <string name="setup_restricted_body">لو لقيت إذن مقفول في التطبيقات المثبتة خارج المتجر: افتح معلومات التطبيق -&gt; القائمة الثلاثية فوق -&gt; السماح بالإعدادات المقيدة.</string>
+    <string name="setup_open_app_info">فتح معلومات التطبيق</string>
+    <string name="appearance_title">المظهر والألوان</string>
+    <string name="appearance_theme_mode">وضع الإضاءة</string>
+    <string name="appearance_palette">لوحة الألوان</string>
+    <string name="appearance_amoled">أسود أموليد داكن بالكامل</string>
 </resources>

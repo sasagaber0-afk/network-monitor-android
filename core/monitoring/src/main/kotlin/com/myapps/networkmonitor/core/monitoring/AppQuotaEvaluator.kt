@@ -1,0 +1,137 @@
+package com.myapps.networkmonitor.core.monitoring
+
+import android.app.ActivityManager
+import android.app.AppOpsManager
+import android.app.usage.NetworkStats
+import android.app.usage.NetworkStatsManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.os.Build
+import android.os.Process
+import com.myapps.networkmonitor.core.model.AppQuotaAction
+import com.myapps.networkmonitor.core.model.AppRuleRecord
+import java.time.LocalDate
+import java.time.ZoneId
+import java.util.concurrent.ConcurrentHashMap
+
+data class AppQuotaStatusSnapshot(
+    val rule: AppRuleRecord,
+    val usedBytes: Long,
+    val isOverQuota: Boolean,
+)
+
+data class AppQuotaTriggeredEvent(
+    val rule: AppRuleRecord,
+    val usedBytes: Long,
+    val isLimitReached: Boolean,
+)
+
+class AppQuotaEvaluator(
+    private val context: Context,
+) {
+    private val statsManager: NetworkStatsManager? =
+        context.getSystemService(Context.NETWORK_STATS_SERVICE) as? NetworkStatsManager
+    private val appOps: AppOpsManager? =
+        context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager
+    private val activityManager: ActivityManager? =
+        context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+
+    private val notifiedLevels = ConcurrentHashMap<String, Pair<String, Int>>()
+    @Volatile
+    private var lastEvalMs: Long = 0L
+
+    fun hasUsageAccess(): Boolean {
+        val ops = appOps ?: return false
+        return runCatching {
+            val mode = if (Build.VERSION.SDK_INT >= 29) {
+                ops.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+            } else {
+                @Suppress("DEPRECATION")
+                ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+            }
+            mode == AppOpsManager.MODE_ALLOWED
+        }.getOrDefault(false)
+    }
+
+    @Suppress("DEPRECATION")
+    fun evaluateIfDue(
+        rules: List<AppRuleRecord>,
+        isHotspotActive: Boolean,
+        isCellularActive: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+        force: Boolean = false,
+    ): Pair<List<AppQuotaStatusSnapshot>, List<AppQuotaTriggeredEvent>> {
+        if (!force && nowMs - lastEvalMs < 15_000L) return emptyList<AppQuotaStatusSnapshot>() to emptyList()
+        lastEvalMs = nowMs
+        val quotaRules = rules.filter { (it.quotaBytes ?: 0L) > 0L }
+        if (quotaRules.isEmpty() || !hasUsageAccess()) return emptyList<AppQuotaStatusSnapshot>() to emptyList()
+
+        val uidUsageByPeriod = HashMap<String, Map<Int, Long>>()
+        val snapshots = ArrayList<AppQuotaStatusSnapshot>(quotaRules.size)
+        val events = ArrayList<AppQuotaTriggeredEvent>()
+
+        for (rule in quotaRules) {
+            if (rule.quotaHotspotOnly && !isHotspotActive) continue
+            val quotaBytes = rule.quotaBytes ?: continue
+            val isMonthly = rule.quotaPeriod.equals("monthly", ignoreCase = true)
+            val key = periodKey(isMonthly)
+            val usageMap = uidUsageByPeriod.getOrPut(key) {
+                queryUidBytes(periodStartMs(isMonthly), nowMs, mobileOnly = isCellularActive || rule.quotaHotspotOnly)
+            }
+            val uid = resolveUid(rule.appId) ?: continue
+            val usedBytes = usageMap[uid] ?: 0L
+            val level = when {
+                usedBytes >= quotaBytes -> 2
+                usedBytes >= (quotaBytes * 0.8).toLong() -> 1
+                else -> 0
+            }
+            snapshots += AppQuotaStatusSnapshot(rule = rule, usedBytes = usedBytes, isOverQuota = level == 2)
+
+            val prev = notifiedLevels[rule.appId]
+            val prevLevel = if (prev?.first == key) prev.second else 0
+            if (level > prevLevel) {
+                events += AppQuotaTriggeredEvent(rule = rule, usedBytes = usedBytes, isLimitReached = level == 2)
+                if (level == 2 && rule.quotaAction == AppQuotaAction.QUIT) {
+                    runCatching { activityManager?.killBackgroundProcesses(rule.appId) }
+                }
+            }
+            notifiedLevels[rule.appId] = key to level
+        }
+        return snapshots to events
+    }
+
+    private fun periodStartMs(monthly: Boolean): Long {
+        val date = if (monthly) LocalDate.now().withDayOfMonth(1) else LocalDate.now()
+        return date.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+    }
+
+    private fun periodKey(monthly: Boolean): String =
+        if (monthly) LocalDate.now().withDayOfMonth(1).toString() else LocalDate.now().toString()
+
+    private fun resolveUid(pkg: String): Int? = runCatching {
+        if (Build.VERSION.SDK_INT >= 33) {
+            context.packageManager.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0)).uid
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getApplicationInfo(pkg, 0).uid
+        }
+    }.getOrNull()
+
+    @Suppress("DEPRECATION")
+    private fun queryUidBytes(fromMs: Long, toMs: Long, mobileOnly: Boolean): Map<Int, Long> {
+        val mgr = statsManager ?: return emptyMap()
+        val netType = if (mobileOnly) ConnectivityManager.TYPE_MOBILE else ConnectivityManager.TYPE_WIFI
+        val map = HashMap<Int, Long>()
+        runCatching {
+            val stats = mgr.querySummary(netType, null, fromMs, toMs)
+            val bk = NetworkStats.Bucket()
+            while (stats.hasNextBucket()) {
+                stats.getNextBucket(bk)
+                map[bk.uid] = (map[bk.uid] ?: 0L) + bk.rxBytes + bk.txBytes
+            }
+            stats.close()
+        }
+        return map
+    }
+}

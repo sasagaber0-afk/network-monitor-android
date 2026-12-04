@@ -22,7 +22,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import android.os.Build
 import com.myapps.networkmonitor.BuildConfig
+import com.myapps.networkmonitor.ui.theme.AVAILABLE_PALETTES
 import com.myapps.networkmonitor.core.model.MenuBarContentMode
 import com.myapps.networkmonitor.core.model.SpeedDisplayUnit
 import com.myapps.networkmonitor.core.model.TickerDisplayStyle
@@ -40,6 +42,10 @@ fun SettingsScreen(
     onSetContentMode: (MenuBarContentMode) -> Unit,
     onSetLanguage: (String) -> Unit,
     onSetLaunchAtBoot: (Boolean) -> Unit,
+    onSetThemeMode: (String) -> Unit,
+    onSetPalette: (String) -> Unit,
+    onSetAmoled: (Boolean) -> Unit,
+    onOpenSetup: () -> Unit,
     onStopMonitoring: () -> Unit,
     onCheckUpdate: () -> Unit,
     onDownloadInstallUpdate: (ReleaseManifest) -> Unit,
@@ -116,6 +122,48 @@ fun SettingsScreen(
                     OutlinedButton(onClick = onStopMonitoring) {
                         Text("Stop Background Monitoring Service")
                     }
+                }
+            }
+        }
+
+        item {
+            Card {
+                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Appearance & Colors", style = MaterialTheme.typography.titleMedium)
+                    Text("Theme Mode", fontWeight = FontWeight.SemiBold)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("system" to "System", "dark" to "Dark", "light" to "Light").forEach { (id, title) ->
+                            FilterChip(
+                                selected = prefs.themeMode == id,
+                                onClick = { onSetThemeMode(id) },
+                                label = { Text(title) },
+                            )
+                        }
+                    }
+                    Text("Color Palette", fontWeight = FontWeight.SemiBold)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        AVAILABLE_PALETTES
+                            .filter { it.id != "dynamic" || Build.VERSION.SDK_INT >= 31 }
+                            .forEach { p ->
+                                FilterChip(
+                                    selected = prefs.colorPalette == p.id,
+                                    onClick = { onSetPalette(p.id) },
+                                    label = { Text(p.titleEn) },
+                                )
+                            }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "AMOLED Pure Black (Dark Mode)",
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        )
+                        Switch(checked = prefs.amoledBlack, onCheckedChange = onSetAmoled)
+                    }
+                    Button(onClick = onOpenSetup) { Text("Permissions & Battery Setup") }
                 }
             }
         }

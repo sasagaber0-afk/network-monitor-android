@@ -58,6 +58,7 @@ class VodafoneGlanceWidget : GlanceAppWidget() {
     @Composable
     private fun WidgetContent(state: DashboardUiState) {
         val vf = state.vodafoneState
+        val netLabel = state.activeNetwork?.resolvedDisplayName() ?: "Offline"
         val remData = (state.vodafoneEffectiveDataBytes ?: vf.metadata.remainingDataBytes)
             ?.let { SpeedFormatter.formatDataVolume(it) } ?: "—"
         val balStr = vf.metadata.balanceAmount
@@ -73,7 +74,7 @@ class VodafoneGlanceWidget : GlanceAppWidget() {
         ) {
             Row(modifier = GlanceModifier.fillMaxWidth()) {
                 Text(
-                    text = "NetworkMonitor",
+                    text = "NetworkMonitor • $netLabel",
                     style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Bold, color = GlanceTheme.colors.primary),
                 )
             }

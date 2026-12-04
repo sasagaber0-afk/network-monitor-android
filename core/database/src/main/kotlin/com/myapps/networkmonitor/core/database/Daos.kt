@@ -57,7 +57,7 @@ interface NetworkDao {
     @Query(
         """
         UPDATE networks SET
-            ssid = CASE WHEN :transportType = 'wifi' AND :ssid IS NOT NULL THEN :ssid ELSE ssid END,
+            ssid = CASE WHEN :transportType = 'wifi' THEN COALESCE(:ssid, CASE WHEN bssid IS NOT NULL THEN ssid ELSE NULL END) ELSE NULL END,
             bssid = COALESCE(:bssid, bssid),
             gateway_mac = COALESCE(:gatewayMac, gateway_mac),
             gateway_ip = COALESCE(:gatewayIp, gateway_ip),

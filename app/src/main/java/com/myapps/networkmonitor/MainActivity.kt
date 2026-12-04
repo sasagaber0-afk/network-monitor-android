@@ -6,6 +6,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.core.content.ContextCompat
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.myapps.networkmonitor.service.MonitorRuntimeHub
 import com.myapps.networkmonitor.service.NetworkMonitorService
 import com.myapps.networkmonitor.ui.NetworkMonitorApp
@@ -28,7 +30,12 @@ class MainActivity : ComponentActivity() {
             ContextCompat.startForegroundService(this, svc)
         }
         setContent {
-            NetworkMonitorTheme {
+            val prefs by runtimeHub.uiState.collectAsStateWithLifecycle()
+            NetworkMonitorTheme(
+                themeMode = prefs.preferences.themeMode,
+                colorPalette = prefs.preferences.colorPalette,
+                amoledBlack = prefs.preferences.amoledBlack,
+            ) {
                 NetworkMonitorApp()
             }
         }

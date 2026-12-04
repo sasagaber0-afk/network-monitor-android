@@ -1,5 +1,8 @@
 package com.myapps.networkmonitor.ui.screens
 
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -23,9 +26,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.myapps.networkmonitor.core.model.NetworkDisplayNameResolver
+import com.myapps.networkmonitor.core.model.NetworkNameAvailabilityReason
 import com.myapps.networkmonitor.core.model.SpeedFormatter
 import com.myapps.networkmonitor.core.model.StatusTint
 import com.myapps.networkmonitor.service.DashboardUiState
@@ -43,9 +49,11 @@ fun OverviewScreen(
     onToggleHotspotOverride: (String, Boolean?) -> Unit,
     onOpenVodafoneTab: () -> Unit,
     onOpenRouterTab: () -> Unit,
+    onOpenSetup: () -> Unit = {},
 ) {
     val unit = state.preferences.speedDisplayUnit
     val net = state.activeNetwork
+    val context = LocalContext.current
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -60,6 +68,7 @@ fun OverviewScreen(
                             style = MaterialTheme.typography.bodySmall,
                         )
                         Button(onClick = onRequestPermissions) { Text("Grant Missing Permissions") }
+                        OutlinedButton(onClick = onOpenSetup) { Text("Permissions & Setup") }
                     }
                 }
             }
@@ -138,8 +147,31 @@ fun OverviewScreen(
             Card {
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("Active Network & Quota", style = MaterialTheme.typography.titleMedium)
-                    Text("Network: ${net?.ssid ?: net?.interfaceName ?: "Disconnected"} (${net?.transportType?.name ?: "—"})")
+                    val networkDisplay = net?.resolvedDisplayName() ?: "Disconnected"
+                    Text("Network: $networkDisplay (${net?.transportType?.name ?: "—"})")
                     Text("Gateway: ${net?.gatewayIp ?: "—"} • Subnet: ${net?.subnetCidr ?: "—"}")
+                    if (net != null) {
+                        val hint = NetworkDisplayNameResolver.unavailabilityHint(net.nameUnavailableReason, Build.VERSION.SDK_INT)
+                        if (hint != null) {
+                            Text(
+                                text = hint,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                            )
+                            if (net.nameUnavailableReason == NetworkNameAvailabilityReason.LOCATION_SERVICES_DISABLED) {
+                                OutlinedButton(onClick = {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                        )
+                                    }
+                                }) { Text("Enable Location Services") }
+                            } else if (net.nameUnavailableReason == NetworkNameAvailabilityReason.PERMISSION_DENIED) {
+                                OutlinedButton(onClick = onOpenSetup) { Text("Open Permissions & Setup") }
+                            }
+                        }
+                    }
                     Text("Today: ↓ ${SpeedFormatter.formatDataVolume(state.todayBytesIn)}  ↑ ${SpeedFormatter.formatDataVolume(state.todayBytesOut)}")
                     Text("Cycle Used: ${SpeedFormatter.formatDataVolume(state.cycleUsedBytes)}" +
                         (state.cycleQuotaLimitBytes?.let { " / ${SpeedFormatter.formatDataVolume(it)}" } ?: ""))

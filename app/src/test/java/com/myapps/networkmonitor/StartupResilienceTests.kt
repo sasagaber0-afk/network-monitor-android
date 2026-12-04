@@ -14,6 +14,7 @@ import com.myapps.networkmonitor.core.database.NetworkEntity
 import com.myapps.networkmonitor.core.database.VodafoneAccountStateEntity
 import com.myapps.networkmonitor.core.model.AppRuleRecord
 import com.myapps.networkmonitor.core.model.HotspotConfidence
+import com.myapps.networkmonitor.core.model.NetworkDisplayNameResolver
 import com.myapps.networkmonitor.core.model.NetworkIdentity
 import com.myapps.networkmonitor.core.model.NetworkTransportType
 import com.myapps.networkmonitor.core.model.VodafoneAccountState
@@ -356,6 +357,67 @@ class StartupResilienceTests {
         } finally {
             serviceController.destroy()
             activityController.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun `Scenario 13 - Setup route, consistent network naming, and theme or quota controls work`() = runBlocking {
+        assertTrue("setup route must be registered", "setup" in ALL_APP_ROUTES)
+
+        val liveIdentity = NetworkIdentity(
+            fingerprintId = "net_sasa_gaber",
+            gatewayIp = "192.168.1.1",
+            interfaceName = "wlan0",
+            transportType = NetworkTransportType.WIFI,
+            ssid = "Sasa gaber",
+            displayName = "Sasa gaber",
+            isHotspot = false,
+            confidence = HotspotConfidence.UNMETERED,
+            score = 0,
+        )
+        val storedResolved = NetworkDisplayNameResolver.resolveForStored(
+            transportType = NetworkTransportType.WIFI,
+            rawSsid = "Sasa gaber",
+            userFriendlyName = null,
+            interfaceName = "wlan0",
+        )
+        assertEquals("Sasa gaber", liveIdentity.resolvedDisplayName())
+        assertEquals(liveIdentity.resolvedDisplayName(), storedResolved)
+
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            val vm = ViewModelProvider(controller.get())[MainViewModel::class.java]
+            idleUntilCompleted(vm.setColorPalette("emerald"))
+            idleUntilCompleted(vm.setAmoledBlack(true))
+            idleUntilCompleted(vm.setThemeMode("dark"))
+            assertEquals("emerald", vm.uiState.value.colorPalette)
+            assertTrue(vm.uiState.value.amoledBlack)
+            assertEquals("dark", vm.uiState.value.themeMode)
+
+            vm.setGlobalSpeedLimit(256_000L)
+            assertEquals(256_000L, vm.uiState.value.vpnSnapshot.globalSpeedLimitBps)
+            vm.setGlobalSpeedLimit(null)
+            assertNull(vm.uiState.value.vpnSnapshot.globalSpeedLimitBps)
+
+            idleUntilCompleted(
+                vm.setAppQuota(
+                    packageName = "com.example.stream",
+                    displayName = "Stream App",
+                    quotaMb = 500L,
+                    quotaPeriod = "monthly",
+                ),
+            )
+            val savedRule = vm.uiState.value.appRules.firstOrNull { it.appId == "com.example.stream" }
+            assertNotNull(savedRule)
+            assertEquals("monthly", savedRule!!.quotaPeriod)
+            assertEquals(500L * 1_048_576L, savedRule.quotaBytes)
+
+            idleUntilCompleted(vm.setAppQuota("com.example.stream", "Stream App", quotaMb = null))
+            val clearedRule = vm.uiState.value.appRules.firstOrNull { it.appId == "com.example.stream" }
+            assertNotNull(clearedRule)
+            assertNull(clearedRule!!.quotaBytes)
+        } finally {
+            controller.pause().stop().destroy()
         }
     }
 }

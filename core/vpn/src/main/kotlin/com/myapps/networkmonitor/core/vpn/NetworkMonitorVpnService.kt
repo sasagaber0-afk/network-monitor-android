@@ -66,28 +66,75 @@ class VpnGuardController @Inject constructor(
     private val uidToPackageCache = ConcurrentHashMap<Int, String>()
     private var localProxyServer: LocalHttpProxyServer? = null
 
-    fun updateAppRules(rules: List<AppRuleRecord>) {
+    fun updateAppRules(rulesInput: List<AppRuleRecord>) {
+        val oldLimitPackages = _snapshot.value.packageRateLimitsBps.keys
+        val oldBlocked = _snapshot.value.blockedPackages
         rulesByPackage.clear()
-        for (r in rules) rulesByPackage[r.appId] = r
+        for (r in rulesInput) rulesByPackage[r.appId] = r
+        val newBlocked = rulesInput.filter { it.hotspotShieldBlocked }.map { it.appId }.toSet()
+        val newLimits = rulesInput.mapNotNull { r ->
+            val lim = listOfNotNull(r.downloadLimitBps, r.uploadLimitBps).filter { it > 0L }.minOrNull()
+            if (lim != null) r.appId to lim else null
+        }.toMap()
         _snapshot.update { cur ->
             cur.copy(
-                blockedPackages = rules.filter { it.hotspotShieldBlocked }.map { it.appId }.toSet(),
-                packageRateLimitsBps = rules.mapNotNull { r ->
-                    val lim = listOfNotNull(r.downloadLimitBps, r.uploadLimitBps).filter { it > 0L }.minOrNull()
-                    if (lim != null) r.appId to lim else null
-                }.toMap(),
+                blockedPackages = newBlocked,
+                packageRateLimitsBps = newLimits,
             )
         }
+        val needsTunReconfig = _snapshot.value.isRunning &&
+            (oldLimitPackages != newLimits.keys || oldBlocked != newBlocked)
+        if (needsTunReconfig) {
+            reconfigureIfRunning()
+        }
+    }
+
+    fun setGlobalSpeedLimit(limitBps: Long?) {
+        val clean = limitBps?.takeIf { it > 0L }
+        val prev = _snapshot.value.globalSpeedLimitBps
+        _snapshot.update { it.copy(globalSpeedLimitBps = clean, isDraining = false) }
+        if (prev != clean) {
+            if (_snapshot.value.isRunning) {
+                reconfigureIfRunning()
+            } else if (clean != null && prepareVpnIntent() == null) {
+                startVpnService()
+            }
+        }
+    }
+
+    fun buildUidTunnelLimits(): Map<Int, AppTunnelLimit> {
+        val out = HashMap<Int, AppTunnelLimit>()
+        for (r in rulesByPackage.values) {
+            val lim = listOfNotNull(r.downloadLimitBps, r.uploadLimitBps).filter { it > 0L }.minOrNull()
+            if (!r.hotspotShieldBlocked && lim == null) continue
+            val uid = runCatching {
+                @Suppress("DEPRECATION")
+                context.packageManager.getApplicationInfo(r.appId, 0).uid
+            }.getOrNull() ?: continue
+            val candidate = AppTunnelLimit(blockAll = r.hotspotShieldBlocked, slowBps = lim)
+            val prev = out[uid]
+            if (prev == null || candidate.effectiveBps < prev.effectiveBps) {
+                out[uid] = candidate
+            }
+        }
+        return out
+    }
+
+    fun regulatedPackageNames(): Set<String> =
+        (_snapshot.value.blockedPackages + _snapshot.value.packageRateLimitsBps.keys)
+
+    private fun reconfigureIfRunning() {
+        val intent = Intent(context, NetworkMonitorVpnService::class.java).apply {
+            action = NetworkMonitorVpnService.ACTION_RECONFIGURE
+        }
+        runCatching { ContextCompat.startForegroundService(context, intent) }
     }
 
     fun setGuardMode(mode: VodafoneGatewayMode, customBlockedDomains: List<String> = _snapshot.value.customBlockedDomains) {
         val prevMode = _snapshot.value.mode
         _snapshot.update { it.copy(mode = mode, customBlockedDomains = customBlockedDomains) }
         if (_snapshot.value.isRunning && prevMode != mode) {
-            val intent = Intent(context, NetworkMonitorVpnService::class.java).apply {
-                action = NetworkMonitorVpnService.ACTION_RECONFIGURE
-            }
-            runCatching { ContextCompat.startForegroundService(context, intent) }
+            reconfigureIfRunning()
         }
     }
 
@@ -101,10 +148,31 @@ class VpnGuardController @Inject constructor(
     }
 
     fun stopVpnService() {
+        val snap = _snapshot.value
+        val activeBps = snap.tunnelDownloadBps + snap.tunnelUploadBps
+        val actionName = if (snap.isRunning && activeBps >= 16_384L) {
+            NetworkMonitorVpnService.ACTION_DRAIN_OR_STOP
+        } else {
+            NetworkMonitorVpnService.ACTION_STOP
+        }
         val intent = Intent(context, NetworkMonitorVpnService::class.java).apply {
-            action = NetworkMonitorVpnService.ACTION_STOP
+            action = actionName
         }
         runCatching { context.startService(intent) }
+    }
+
+    fun updateTunnelStats(stats: TunnelStatsSnapshot, draining: Boolean? = null) {
+        _snapshot.update { cur ->
+            cur.copy(
+                tunnelDownloadBps = stats.dlBps,
+                tunnelUploadBps = stats.ulBps,
+                activeTcpFlows = stats.tcpOpen,
+                activeUdpFlows = stats.udpOpen,
+                quicDrops = stats.quicDrops,
+                retransmits = stats.retransmits,
+                isDraining = draining ?: cur.isDraining,
+            )
+        }
     }
 
     fun startLocalProxy(port: Int = 18890, listenOnLan: Boolean = false): Int {
@@ -126,7 +194,20 @@ class VpnGuardController @Inject constructor(
     }
 
     fun setVpnRunning(running: Boolean) {
-        _snapshot.update { it.copy(isRunning = running) }
+        _snapshot.update { cur ->
+            if (running) {
+                cur.copy(isRunning = true)
+            } else {
+                cur.copy(
+                    isRunning = false,
+                    isDraining = false,
+                    tunnelDownloadBps = 0L,
+                    tunnelUploadBps = 0L,
+                    activeTcpFlows = 0,
+                    activeUdpFlows = 0,
+                )
+            }
+        }
     }
 
     fun resolvePackageForUid(uid: Int): String? =
@@ -342,15 +423,19 @@ class NetworkMonitorVpnService : VpnService() {
         const val ACTION_START = "com.myapps.networkmonitor.vpn.START"
         const val ACTION_RECONFIGURE = "com.myapps.networkmonitor.vpn.RECONFIGURE"
         const val ACTION_STOP = "com.myapps.networkmonitor.vpn.STOP"
+        const val ACTION_DRAIN_OR_STOP = "com.myapps.networkmonitor.vpn.DRAIN_OR_STOP"
         private const val VPN_CHANNEL_ID = "nm_vpn_guard"
         private const val NOTIF_ID_VPN = 1002
         private const val SYNTHETIC_VPN_CLIENT_IP = "10.88.0.2"
         private const val SYNTHETIC_VPN_DNS_IP = "10.88.0.1"
+        private const val DRAIN_QUIET_BPS = 16_384L
         private val UPSTREAM_DNS_SERVERS = listOf("1.1.1.1", "185.228.168.168")
     }
 
     private var tunInterface: ParcelFileDescriptor? = null
     private var readerJob: Job? = null
+    private var drainJob: Job? = null
+    private var tunnelRelay: UserSpaceTunnelRelay? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val controller: VpnGuardController by lazy {
@@ -359,6 +444,10 @@ class NetworkMonitorVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_DRAIN_OR_STOP -> {
+                handleDrainOrStop()
+                return START_STICKY
+            }
             ACTION_STOP -> {
                 stopVpn()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -369,7 +458,11 @@ class NetworkMonitorVpnService : VpnService() {
                 stopVpn()
                 startVpn()
             }
-            else -> startVpn()
+            else -> {
+                drainJob?.cancel()
+                controller.updateTunnelStats(TunnelRuntimeStats.snapshot(), draining = false)
+                startVpn()
+            }
         }
         return START_STICKY
     }
@@ -387,10 +480,43 @@ class NetworkMonitorVpnService : VpnService() {
         super.onDestroy()
     }
 
+    private fun handleDrainOrStop() {
+        val relay = tunnelRelay
+        if (relay == null) {
+            stopVpn()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+        if (drainJob?.isActive == true) return
+        relay.updateGlobalRateBps(1_000_000_000L)
+        controller.updateTunnelStats(TunnelRuntimeStats.snapshot(), draining = true)
+        drainJob = serviceScope.launch {
+            var quietTicks = 0
+            val deadlineMs = System.currentTimeMillis() + 300_000L
+            while (System.currentTimeMillis() < deadlineMs) {
+                kotlinx.coroutines.delay(2_000L)
+                val snap = controller.snapshot.value
+                if (!snap.isDraining) return@launch
+                if (snap.tunnelDownloadBps + snap.tunnelUploadBps < DRAIN_QUIET_BPS) {
+                    if (++quietTicks >= 2) break
+                } else {
+                    quietTicks = 0
+                }
+            }
+            stopVpn()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
     private fun startVpn() {
         if (tunInterface != null) return
-        val mode = controller.snapshot.value.mode
-        if (mode == VodafoneGatewayMode.BYPASS) {
+        val snap = controller.snapshot.value
+        val mode = snap.mode
+        val needsFullRelay = mode != VodafoneGatewayMode.KILL_SWITCH &&
+            (snap.globalSpeedLimitBps != null || snap.packageRateLimitsBps.isNotEmpty() || snap.blockedPackages.isNotEmpty())
+        if (mode == VodafoneGatewayMode.BYPASS && !needsFullRelay) {
             stopVpn()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -402,21 +528,48 @@ class NetworkMonitorVpnService : VpnService() {
         val builder = Builder()
             .setSession("NetworkMonitor Guard (${mode.wireValue})")
             .setMtu(1500)
-            .addAddress(SYNTHETIC_VPN_CLIENT_IP, 30)
-            .addDnsServer(SYNTHETIC_VPN_DNS_IP)
 
-        // Never route NetworkMonitor itself into TUN so Vodafone API / Cloudflare / Router / Telegram keep working
-        runCatching { builder.addDisallowedApplication(packageName) }
-
+        var perAppOnly = false
         if (mode == VodafoneGatewayMode.KILL_SWITCH) {
-            builder.addAddress("fd00:88::2", 126)
-            builder.addRoute("0.0.0.0", 0)
-            builder.addRoute("::", 0)
-            // Keep Telegram Messenger reachable during emergency cutoff if installed
+            builder.addAddress(SYNTHETIC_VPN_CLIENT_IP, 30)
+                .addDnsServer(SYNTHETIC_VPN_DNS_IP)
+                .addAddress("fd00:88::2", 126)
+                .addRoute("0.0.0.0", 0)
+                .addRoute("::", 0)
+            runCatching { builder.addDisallowedApplication(packageName) }
             runCatching { builder.addDisallowedApplication("org.telegram.messenger") }
+        } else if (needsFullRelay) {
+            builder.addAddress("10.255.0.2", 32)
+                .addAddress("fd00:1:2::2", 128)
+                .addRoute("0.0.0.0", 0)
+                .addRoute("::", 0)
+                .setBlocking(true)
+            val regulated = controller.regulatedPackageNames().filter { it != packageName }
+            perAppOnly = snap.globalSpeedLimitBps == null &&
+                mode == VodafoneGatewayMode.MONITOR &&
+                snap.customBlockedDomains.isEmpty() &&
+                regulated.isNotEmpty()
+            var allowedCount = 0
+            if (perAppOnly) {
+                for (pkg in regulated) {
+                    runCatching {
+                        builder.addAllowedApplication(pkg)
+                        allowedCount++
+                    }
+                }
+            }
+            if (!perAppOnly || allowedCount == 0) {
+                perAppOnly = false
+                runCatching { builder.addDisallowedApplication(packageName) }
+            }
+            for (dns in UpstreamDnsDiscoverer.discoverIpv4Servers(this)) {
+                runCatching { builder.addDnsServer(dns) }
+            }
         } else {
-            // Route ONLY synthetic DNS endpoint 10.88.0.1/32 into TUN so normal TCP/UDP/QUIC flows stay native
-            builder.addRoute(SYNTHETIC_VPN_DNS_IP, 32)
+            builder.addAddress(SYNTHETIC_VPN_CLIENT_IP, 30)
+                .addDnsServer(SYNTHETIC_VPN_DNS_IP)
+                .addRoute(SYNTHETIC_VPN_DNS_IP, 32)
+            runCatching { builder.addDisallowedApplication(packageName) }
         }
 
         val pfd = runCatching { builder.establish() }.getOrNull() ?: run {
@@ -426,6 +579,25 @@ class NetworkMonitorVpnService : VpnService() {
         }
         tunInterface = pfd
         controller.setVpnRunning(true)
+
+        if (needsFullRelay) {
+            val relay = UserSpaceTunnelRelay(
+                vpn = this,
+                pfd = pfd,
+                initialGlobalRateBps = snap.globalSpeedLimitBps,
+                perAppOnly = perAppOnly,
+                uidLimitProvider = { controller.buildUidTunnelLimits() },
+                policyProvider = {
+                    val cur = controller.snapshot.value
+                    cur.mode to cur.customBlockedDomains
+                },
+                onStatsPublished = { stats -> controller.updateTunnelStats(stats) },
+                onDomainTraffic = { domain, bytes, blocked -> controller.recordDomainTraffic(domain, bytes, blocked) },
+            )
+            tunnelRelay = relay
+            relay.start()
+            return
+        }
 
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         if (cm == null) {
@@ -624,10 +796,22 @@ class NetworkMonitorVpnService : VpnService() {
     }
 
     private fun stopVpn() {
+        drainJob?.cancel()
+        drainJob = null
+        val relay = tunnelRelay
+        tunnelRelay = null
+        if (relay != null) {
+            val resetThread = Thread { runCatching { relay.resetAllFlows() } }.apply {
+                isDaemon = true
+                start()
+            }
+            runCatching { resetThread.join(400) }
+        }
         readerJob?.cancel()
         readerJob = null
         runCatching { tunInterface?.close() }
         tunInterface = null
+        relay?.stop()
         controller.setVpnRunning(false)
     }
 }

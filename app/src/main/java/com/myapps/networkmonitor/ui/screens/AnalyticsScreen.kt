@@ -29,6 +29,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.myapps.networkmonitor.core.model.BandwidthHistoryRange
+import com.myapps.networkmonitor.core.model.NetworkDisplayNameResolver
 import com.myapps.networkmonitor.core.model.SpeedFormatter
 import com.myapps.networkmonitor.service.DashboardUiState
 import com.myapps.networkmonitor.ui.theme.CrimsonAlert
@@ -63,7 +64,14 @@ fun AnalyticsScreen(
                         Text("Select Network Profile", style = MaterialTheme.typography.titleMedium)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             state.knownNetworks.forEach { net ->
-                                val label = net.userFriendlyName ?: net.ssid ?: net.interfaceName
+                                val activeMatch = state.activeNetwork?.takeIf { it.fingerprintId == net.id }
+                                val label = activeMatch?.resolvedDisplayName()
+                                    ?: NetworkDisplayNameResolver.resolveForStored(
+                                        userFriendlyName = net.userFriendlyName,
+                                        ssid = net.ssid,
+                                        transportWireValue = net.transportType,
+                                        isHotspot = net.isHotspot,
+                                    )
                                 FilterChip(
                                     selected = net.id == selectedNetId,
                                     onClick = {

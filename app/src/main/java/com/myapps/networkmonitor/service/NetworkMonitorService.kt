@@ -27,6 +27,7 @@ import com.myapps.networkmonitor.core.database.FlushTrigger
 import com.myapps.networkmonitor.core.database.NetworkDatabaseRepository
 import com.myapps.networkmonitor.core.database.PreferencesStore
 import com.myapps.networkmonitor.core.database.UsageAccumulator
+import com.myapps.networkmonitor.core.model.AppQuotaAction
 import com.myapps.networkmonitor.core.model.BillingCycleCalculator
 import com.myapps.networkmonitor.core.model.HotspotConfidence
 import com.myapps.networkmonitor.core.model.MenuBarContentMode
@@ -41,6 +42,7 @@ import com.myapps.networkmonitor.core.model.VodafoneGuardEvaluator
 import com.myapps.networkmonitor.core.monitoring.AndroidNetworkIdentifier
 import com.myapps.networkmonitor.core.monitoring.AndroidPerAppTrafficMonitor
 import com.myapps.networkmonitor.core.monitoring.AndroidRouteResolver
+import com.myapps.networkmonitor.core.monitoring.AppQuotaEvaluator
 import com.myapps.networkmonitor.core.monitoring.AndroidTrafficMonitor
 import com.myapps.networkmonitor.core.monitoring.UPnPRouterTrafficProbe
 import com.myapps.networkmonitor.core.network.NetworkDiagnosticsEngine
@@ -55,11 +57,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -83,8 +87,11 @@ class NetworkMonitorService : Service() {
     }
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + coroutineErrorHandler)
     private val quotaEvaluator = QuotaAlertEvaluator()
+    private val appQuotaEvaluator by lazy { AppQuotaEvaluator(applicationContext) }
     private lateinit var accumulator: UsageAccumulator
     private var monitorJob: Job? = null
+    private val sampleWakeSignal = Channel<Unit>(Channel.CONFLATED)
+    private var connectivityObserverJob: Job? = null
     private var latencyJob: Job? = null
     private var upnpJob: Job? = null
     private var routerPollJob: Job? = null
@@ -206,10 +213,18 @@ class NetworkMonitorService : Service() {
 
     private fun startMonitoringLoop() {
         monitorJob?.cancel()
+        connectivityObserverJob?.cancel()
+        connectivityObserverJob = serviceScope.launch {
+            routeResolver.connectivityVersion
+                .drop(1)
+                .collect { sampleWakeSignal.trySend(Unit) }
+        }
         monitorJob = serviceScope.launch {
             while (isActive) {
                 runCatching { performSingleSampleTick() }
-                delay(computeAdaptiveDelayMs())
+                withTimeoutOrNull(computeAdaptiveDelayMs()) {
+                    sampleWakeSignal.receive()
+                }
             }
         }
     }
@@ -271,6 +286,41 @@ class NetworkMonitorService : Service() {
         val nowSec = nowMs / 1000L
         val nextHistory = (curState.speedHistory + SpeedHistorySample(dlBps, ulBps, nowMs)).takeLast(60)
 
+        val (_, appEvents) = appQuotaEvaluator.evaluateIfDue(
+            rules = appRules,
+            isHotspotActive = identity?.isHotspot == true,
+            isCellularActive = identity?.transportType == NetworkTransportType.CELLULAR,
+            nowMs = nowMs,
+        )
+        var rulesModified = false
+        for (ev in appEvents) {
+            val usedLabel = SpeedFormatter.formatDataVolume(ev.usedBytes)
+            val limLabel = SpeedFormatter.formatDataVolume(ev.rule.quotaBytes ?: 0L)
+            val title = if (ev.isLimitReached) {
+                "${ev.rule.displayName} reached its ${ev.rule.quotaPeriod} quota"
+            } else {
+                "${ev.rule.displayName} passed 80% quota"
+            }
+            fireAlertNotification(
+                NetworkMonitorApplication.CHANNEL_QUOTA_ALERTS,
+                ("app_${ev.rule.appId}_${ev.isLimitReached}").hashCode(),
+                title,
+                "$usedLabel / $limLabel",
+            )
+            if (ev.isLimitReached &&
+                (ev.rule.quotaAction == AppQuotaAction.PAUSE || ev.rule.quotaAction == AppQuotaAction.QUIT) &&
+                !ev.rule.hotspotShieldBlocked
+            ) {
+                repository.saveAppRule(ev.rule.copy(hotspotShieldBlocked = true))
+                rulesModified = true
+            }
+        }
+        if (rulesModified) {
+            val updatedRules = repository.getAppRules()
+            vpnGuardController.updateAppRules(updatedRules)
+            runtimeHub.updateState { it.copy(appRules = updatedRules, vpnSnapshot = vpnGuardController.snapshot.value) }
+        }
+
         // Evaluate Quota & Hotspot Surge alerts with exact billing cycle start
         val notifAllowed = hasPostNotificationsPermission()
         val locationAllowed = hasLocationOrNearbyWifiPermission()
@@ -281,7 +331,7 @@ class NetworkMonitorService : Service() {
             val resetSec = BillingCycleCalculator.nextResetEpochSec(nowSec, bDay)
             quotaEvaluator.evaluate(
                 networkId = id.fingerprintId,
-                networkName = netEntity?.userFriendlyName ?: id.ssid ?: id.interfaceName,
+                networkName = id.resolvedDisplayName(),
                 isHotspot = id.isHotspot,
                 cycleUsedBytes = curState.cycleUsedBytes,
                 monthlyQuotaBytes = netEntity?.monthlyQuotaBytes,
@@ -311,6 +361,7 @@ class NetworkMonitorService : Service() {
                 hasUsageStatsPermission = perAppMonitor.hasUsageStatsPermission(),
                 hasNotificationsPermission = notifAllowed,
                 hasLocationPermission = locationAllowed,
+                hasLocationServicesEnabled = routeResolver.isLocationServicesEnabled(),
             )
         }
 
@@ -497,7 +548,7 @@ class NetworkMonitorService : Service() {
 
     private fun updateTickerNotification(identity: NetworkIdentity?, dlBps: Double, ulBps: Double) {
         val cur = runtimeHub.uiState.value
-        val netLabel = identity?.ssid ?: identity?.interfaceName ?: "Offline"
+        val netLabel = identity?.resolvedDisplayName() ?: "Offline"
         val vfLabel = cur.vodafoneEffectiveDataBytes?.let { " • VF ${SpeedFormatter.formatDataVolume(it)}" }.orEmpty()
         val cycleLabel = SpeedFormatter.formatDataVolume(cur.cycleUsedBytes)
         val subtitle = "$netLabel • Cycle $cycleLabel$vfLabel"

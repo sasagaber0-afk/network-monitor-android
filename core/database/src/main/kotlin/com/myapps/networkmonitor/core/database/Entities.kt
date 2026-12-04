@@ -64,6 +64,7 @@ data class AppRuleEntity(
     @ColumnInfo(name = "download_limit_bps") val downloadLimitBps: Long? = null,
     @ColumnInfo(name = "upload_limit_bps") val uploadLimitBps: Long? = null,
     @ColumnInfo(name = "hotspot_shield_blocked") val hotspotShieldBlocked: Boolean = false,
+    @ColumnInfo(name = "quota_period", defaultValue = "daily") val quotaPeriod: String = "daily",
 )
 
 @Entity(
