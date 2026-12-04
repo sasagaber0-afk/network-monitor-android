@@ -5,10 +5,6 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.service.quicksettings.Tile
-import android.app.PendingIntent
-import android.content.Intent
-import android.net.VpnService
-import android.os.Build
 import android.service.quicksettings.TileService
 import com.myapps.networkmonitor.core.model.VodafoneGatewayMode
 import com.myapps.networkmonitor.core.vpn.VpnGuardController
