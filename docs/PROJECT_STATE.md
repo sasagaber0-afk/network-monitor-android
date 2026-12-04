@@ -2,8 +2,8 @@
 
 **Last Updated:** 2026-12-04  
 **Repository:** `https://github.com/sasagaber0-afk/network-monitor-android`  
-**Current Execution Wave:** **P0 Cold-Start Hotfix (`v1.0.1`) — Verifying on GitHub Actions CI**  
-**Current Target Release Version:** `v1.0.1` (`versionCode = 1000100`; previous `v1.0.0` at `99609db` remains preserved)
+**Current Execution Wave:** **Real-Device QA Bugfix (`v1.0.2`) — Verifying on CI & Xiaomi Redmi Note 14**  
+**Current Target Release Version:** `v1.0.2` (`versionCode = 1000200`; `v1.0.0` & `v1.0.1` remain preserved)
 
 ---
 
@@ -17,8 +17,9 @@
 - [x] **Wave C (Phases 5–7 Core):** `:core:vpn` (DNS-intercept TUN + fail-closed Kill-Switch + `:18890` local proxy), `:core:companion` (Telegram Bot + Cloudflare Worker), `:core:analytics` (daily rollups, burn forecast, `DatabasePruneWorker`), `:core:updater` (`github` cert-pinned OTA + `play` NoOp).
 - [x] **Wave D (App UI & Surfaces):** Material 3 Compose app (5 bottom tabs + Analytics, Settings, ISP WebView Login + 6 Huawei Router sub-tabs including `F-097` & `F-109`), non-blocking `NetworkMonitorService`, Jetpack Glance Home Widget, Quick Settings Tile, EN/AR RTL layout & resources.
 - [x] **Wave E (Adversarial Audit & `v1.0.0` Release):** Published signed `v1.0.0` on GitHub Releases (`99609db`).
-- [x] **P0 Post-Splash Crash Root Cause & `v1.0.1` Remediation:** Diagnosed deterministic `SQLiteException` caused by `db.execSQL("PRAGMA wal_autocheckpoint=200;")` inside `DatabaseModule` `onOpen()` invoked on an unguarded `NetworkMonitorService` startup coroutine; replaced PRAGMA execution with `setForeignKeyConstraintsEnabled(true)` + cursor `query()`, hardened Tink/DataStore/FGS/SystemService/ProGuard cold-start paths, and added 10 regression test scenarios.
-- [ ] **Signed Release `v1.0.1` & Physical Phone Retest:** Verifying on GitHub Actions CI & releasing `v1.0.1`; physical phone testing remains **`Pending Phone`**.
+- [x] **`v1.0.1` Cold-Start P0 Fix & Physical-Device Confirmation (Redmi Note 14):** Confirmed `v1.0.0` crash stack trace via `adb logcat`; verified `v1.0.1` clean cold start, SQLite WAL persistence across `force-stop` relaunch, permission grants, live ticker notification (`nm_live_ticker`), and local VPN service (`nm_vpn_guard`) on `Xiaomi 24117RN76G` (Android 14).
+- [x] **`v1.0.2` Live QA Defect Remediation:** Fixed P0 `Routes.ISP_WEB_LOGIN` missing `NavHost` destination crash captured in live phone logcat (`17:06:09`), hardened `IspWebLoginScreen` JS bridge & `MainViewModel` async/export/sync error handling, and fixed switch-row wrapping across Compose screens.
+- [ ] **Signed Release `v1.0.2` & Physical Phone Live Sweep:** Verifying on CI, installing signed `v1.0.2` onto connected Redmi Note 14 via `adb install -r`, and verifying cold start & live state.
 
 ---
 

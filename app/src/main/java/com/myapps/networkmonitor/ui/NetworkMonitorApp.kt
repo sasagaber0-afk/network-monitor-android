@@ -56,7 +56,7 @@ import com.myapps.networkmonitor.ui.screens.VodafoneScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
-private object Routes {
+internal object Routes {
     const val OVERVIEW = "overview"
     const val APPS = "apps"
     const val ROUTER = "router"
@@ -65,6 +65,8 @@ private object Routes {
     const val ANALYTICS = "analytics"
     const val SETTINGS = "settings"
     const val ISP_WEB_LOGIN = "isp_web_login"
+
+    val allRoutes = listOf(OVERVIEW, APPS, ROUTER, VODAFONE, QUALITY, ANALYTICS, SETTINGS, ISP_WEB_LOGIN)
 }
 
 private data class BottomTab(val route: String, val label: String, val icon: ImageVector)
@@ -107,8 +109,12 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
     ) { uri ->
         if (uri != null) {
             ioScope.launch(Dispatchers.IO) {
-                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                if (bytes != null) viewModel.importVodafoneHarBytes(bytes)
+                runCatching {
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    if (bytes != null) viewModel.importVodafoneHarBytes(bytes)
+                }.onFailure { err ->
+                    android.util.Log.w("NetworkMonitorUI", "HAR open failed: ${err.javaClass.simpleName}")
+                }
             }
         }
     }
@@ -124,16 +130,12 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
     val layoutDir = if (state.preferences.appLanguage == "ar") LayoutDirection.Rtl else LayoutDirection.Ltr
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route ?: Routes.OVERVIEW
+    val showScaffoldChrome = currentRoute != Routes.ISP_WEB_LOGIN
 
     CompositionLocalProvider(LocalLayoutDirection provides layoutDir) {
-        if (currentRoute == Routes.ISP_WEB_LOGIN) {
-            IspWebLoginScreen(
-                onBack = { navController.popBackStack() },
-                onCapturedEvent = { ev -> viewModel.handleWebCaptureEvent(ev) },
-            )
-        } else {
-            Scaffold(
-                topBar = {
+        Scaffold(
+            topBar = {
+                if (showScaffoldChrome) {
                     TopAppBar(
                         title = {
                             Text(
@@ -165,9 +167,11 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
                             }
                         },
                     )
-                },
-                snackbarHost = { SnackbarHost(snackbarHostState) },
-                bottomBar = {
+                }
+            },
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            bottomBar = {
+                if (showScaffoldChrome) {
                     NavigationBar {
                         bottomTabs.forEach { tab ->
                             NavigationBarItem(
@@ -184,142 +188,161 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
                             )
                         }
                     }
-                },
-            ) { innerPadding ->
-                NavHost(
-                    navController = navController,
-                    startDestination = Routes.OVERVIEW,
-                    modifier = Modifier.padding(innerPadding),
-                ) {
-                    composable(Routes.OVERVIEW) {
-                        OverviewScreen(
-                            state = state,
-                            onRequestPermissions = {
-                                val reqs = buildList {
-                                    if (Build.VERSION.SDK_INT >= 33) {
-                                        add(Manifest.permission.POST_NOTIFICATIONS)
-                                        add(Manifest.permission.NEARBY_WIFI_DEVICES)
-                                    }
-                                    add(Manifest.permission.ACCESS_FINE_LOCATION)
-                                }.toTypedArray()
-                                permLauncher.launch(reqs)
-                            },
-                            onToggleHotspotOverride = viewModel::setHotspotOverride,
-                            onOpenVodafoneTab = {
-                                navController.navigate(Routes.VODAFONE) { launchSingleTop = true }
-                            },
-                            onOpenRouterTab = {
-                                navController.navigate(Routes.ROUTER) { launchSingleTop = true }
-                            },
-                        )
-                    }
-                    composable(Routes.APPS) {
-                        AppsAndVpnScreen(
-                            state = state,
-                            onToggleVpn = { start ->
-                                val consent = viewModel.startOrStopVpn(start)
-                                if (consent != null) vpnPrepareLauncher.launch(consent)
-                            },
-                            onToggleProxy = viewModel::toggleLocalProxyServer,
-                            onSetGuardMode = { mode -> viewModel.setGuardMode(mode) },
-                            onAddBlockedDomain = viewModel::addCustomBlockedDomain,
-                            onRemoveBlockedDomain = viewModel::removeCustomBlockedDomain,
-                            onToggleAppBlocked = { pkg, label, blocked ->
-                                viewModel.toggleAppBlocked(pkg, label, blocked)
-                            },
-                            onSetAppLimit = { pkg, label, capBps ->
-                                viewModel.setAppBandwidthLimit(pkg, label, capBps)
-                            },
-                        )
-                    }
-                    composable(Routes.ROUTER) {
-                        RouterScreen(
-                            state = state,
-                            onConnectPassword = viewModel::connectRouterWithPassword,
-                            onRefresh = viewModel::refreshRouterDetails,
-                            onToggleMobileData = viewModel::toggleRouterMobileData,
-                            onBlockDevice = viewModel::toggleRouterDeviceBlock,
-                            onPinStaticIp = viewModel::pinDeviceStaticIp,
-                            onApplyDnsPreset = viewModel::applyCleanBrowsingDns,
-                            onVerifyCleanBrowsing = viewModel::verifyCleanBrowsingOnRouter,
-                            onToggleDoHBlock = viewModel::toggleDoHBypassBlocking,
-                            onSaveBlockedWebsites = viewModel::saveBlockedWebsites,
-                            onBlockSiteForDevice = viewModel::blockWebsiteForDevice,
-                            onSetNetMode = viewModel::setRouterNetMode,
-                            onSetAntennaMode = viewModel::setRouterAntennaMode,
-                            onSaveTimeRule = viewModel::saveRouterTimeRule,
-                            onDeleteTimeRule = viewModel::deleteRouterTimeRule,
-                            onSendSms = viewModel::sendRouterSms,
-                            onDeleteSms = viewModel::deleteRouterSms,
-                            onRunUssd = viewModel::runRouterUssd,
-                            onSetRouterQuota = viewModel::setRouterMonthlyQuota,
-                            onRebootRouter = viewModel::rebootRouter,
-                        )
-                    }
-                    composable(Routes.VODAFONE) {
-                        VodafoneScreen(
-                            state = state,
-                            onOpenWebPortalLogin = {
-                                navController.navigate(Routes.ISP_WEB_LOGIN) { launchSingleTop = true }
-                            },
-                            onImportCurlText = viewModel::importVodafoneCurls,
-                            onLaunchHarPicker = { harPickerLauncher.launch(arrayOf("*/*")) },
-                            onSyncNow = viewModel::syncVodafoneNow,
-                            onUpdateGuardConfig = viewModel::updateVodafoneGuardConfig,
-                            onSetGatewayMode = { mode -> viewModel.setGuardMode(mode) },
-                            onSaveCompanionConfig = viewModel::updateCompanionConfig,
-                            onTestTelegram = viewModel::testTelegramNotification,
-                            onPushCloudflare = viewModel::pushToCloudflare,
-                        )
-                    }
-                    composable(Routes.QUALITY) {
-                        QualityScreen(
-                            state = state,
-                            onRunProbe = viewModel::runQualityProbe,
-                            onRunSpeedTest = viewModel::runCloudflareSpeedTest,
-                        )
-                    }
-                    composable(Routes.ANALYTICS) {
-                        AnalyticsScreen(
-                            state = state,
-                            onSelectNetwork = { id, days -> viewModel.refreshKnownNetworksAndAnalytics(id, days) },
-                            onSetMonthlyQuota = viewModel::setMonthlyQuota,
-                            onDeleteNetwork = viewModel::deleteSavedNetwork,
-                            onExportCsv = {
-                                viewModel.exportCsvAndShare { shareIntent -> context.startActivity(shareIntent) }
-                            },
-                            onExportSqlite = {
-                                viewModel.exportSqliteAndShare { shareIntent -> context.startActivity(shareIntent) }
-                            },
-                        )
-                    }
-                    composable(Routes.SETTINGS) {
-                        SettingsScreen(
-                            state = state,
-                            isSelfUpdateSupported = viewModel.isSelfUpdateSupported,
-                            onSetSpeedUnit = viewModel::setSpeedDisplayUnit,
-                            onSetTickerStyle = viewModel::setTickerStyle,
-                            onSetContentMode = viewModel::setContentMode,
-                            onSetLanguage = viewModel::setLanguage,
-                            onSetLaunchAtBoot = viewModel::setLaunchAtBoot,
-                            onStopMonitoring = viewModel::stopMonitoringService,
-                            onCheckUpdate = { viewModel.checkForUpdate(forceRefresh = true) },
-                            onDownloadInstallUpdate = { manifest ->
-                                viewModel.downloadAndInstallUpdate(manifest) {
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                        runCatching {
-                                            context.startActivity(
-                                                Intent(
-                                                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                                    Uri.parse("package:${context.packageName}"),
-                                                )
+                }
+            },
+        ) { innerPadding ->
+            val contentModifier = if (showScaffoldChrome) Modifier.padding(innerPadding) else Modifier
+            NavHost(
+                navController = navController,
+                startDestination = Routes.OVERVIEW,
+                modifier = contentModifier,
+            ) {
+                composable(Routes.OVERVIEW) {
+                    OverviewScreen(
+                        state = state,
+                        onRequestPermissions = {
+                            val reqs = buildList {
+                                if (Build.VERSION.SDK_INT >= 33) {
+                                    add(Manifest.permission.POST_NOTIFICATIONS)
+                                    add(Manifest.permission.NEARBY_WIFI_DEVICES)
+                                }
+                                add(Manifest.permission.ACCESS_FINE_LOCATION)
+                            }.toTypedArray()
+                            runCatching { permLauncher.launch(reqs) }
+                        },
+                        onToggleHotspotOverride = viewModel::setHotspotOverride,
+                        onOpenVodafoneTab = {
+                            navController.navigate(Routes.VODAFONE) {
+                                popUpTo(Routes.OVERVIEW) { saveState = true }
+                                launchSingleTop = true
+                                restoreState = true
+                            }
+                        },
+                        onOpenRouterTab = {
+                            navController.navigate(Routes.ROUTER) {
+                                popUpTo(Routes.OVERVIEW) { saveState = true }
+                                launchSingleTop = true
+                                restoreState = true
+                            }
+                        },
+                    )
+                }
+                composable(Routes.APPS) {
+                    AppsAndVpnScreen(
+                        state = state,
+                        onToggleVpn = { start ->
+                            val consent = viewModel.startOrStopVpn(start)
+                            if (consent != null) runCatching { vpnPrepareLauncher.launch(consent) }
+                        },
+                        onToggleProxy = viewModel::toggleLocalProxyServer,
+                        onSetGuardMode = { mode -> viewModel.setGuardMode(mode) },
+                        onAddBlockedDomain = viewModel::addCustomBlockedDomain,
+                        onRemoveBlockedDomain = viewModel::removeCustomBlockedDomain,
+                        onToggleAppBlocked = { pkg, label, blocked ->
+                            viewModel.toggleAppBlocked(pkg, label, blocked)
+                        },
+                        onSetAppLimit = { pkg, label, capBps ->
+                            viewModel.setAppBandwidthLimit(pkg, label, capBps)
+                        },
+                    )
+                }
+                composable(Routes.ROUTER) {
+                    RouterScreen(
+                        state = state,
+                        onConnectPassword = viewModel::connectRouterWithPassword,
+                        onRefresh = viewModel::refreshRouterDetails,
+                        onToggleMobileData = viewModel::toggleRouterMobileData,
+                        onBlockDevice = viewModel::toggleRouterDeviceBlock,
+                        onPinStaticIp = viewModel::pinDeviceStaticIp,
+                        onApplyDnsPreset = viewModel::applyCleanBrowsingDns,
+                        onVerifyCleanBrowsing = viewModel::verifyCleanBrowsingOnRouter,
+                        onToggleDoHBlock = viewModel::toggleDoHBypassBlocking,
+                        onSaveBlockedWebsites = viewModel::saveBlockedWebsites,
+                        onBlockSiteForDevice = viewModel::blockWebsiteForDevice,
+                        onSetNetMode = viewModel::setRouterNetMode,
+                        onSetAntennaMode = viewModel::setRouterAntennaMode,
+                        onSaveTimeRule = viewModel::saveRouterTimeRule,
+                        onDeleteTimeRule = viewModel::deleteRouterTimeRule,
+                        onSendSms = viewModel::sendRouterSms,
+                        onDeleteSms = viewModel::deleteRouterSms,
+                        onRunUssd = viewModel::runRouterUssd,
+                        onSetRouterQuota = viewModel::setRouterMonthlyQuota,
+                        onRebootRouter = viewModel::rebootRouter,
+                    )
+                }
+                composable(Routes.VODAFONE) {
+                    VodafoneScreen(
+                        state = state,
+                        onOpenWebPortalLogin = {
+                            navController.navigate(Routes.ISP_WEB_LOGIN) { launchSingleTop = true }
+                        },
+                        onImportCurlText = viewModel::importVodafoneCurls,
+                        onLaunchHarPicker = { runCatching { harPickerLauncher.launch(arrayOf("*/*")) } },
+                        onSyncNow = viewModel::syncVodafoneNow,
+                        onUpdateGuardConfig = viewModel::updateVodafoneGuardConfig,
+                        onSetGatewayMode = { mode -> viewModel.setGuardMode(mode) },
+                        onSaveCompanionConfig = viewModel::updateCompanionConfig,
+                        onTestTelegram = viewModel::testTelegramNotification,
+                        onPushCloudflare = viewModel::pushToCloudflare,
+                    )
+                }
+                composable(Routes.QUALITY) {
+                    QualityScreen(
+                        state = state,
+                        onRunProbe = viewModel::runQualityProbe,
+                        onRunSpeedTest = viewModel::runCloudflareSpeedTest,
+                    )
+                }
+                composable(Routes.ANALYTICS) {
+                    AnalyticsScreen(
+                        state = state,
+                        onSelectNetwork = { id, days -> viewModel.refreshKnownNetworksAndAnalytics(id, days) },
+                        onSetMonthlyQuota = viewModel::setMonthlyQuota,
+                        onDeleteNetwork = viewModel::deleteSavedNetwork,
+                        onExportCsv = {
+                            viewModel.exportCsvAndShare { shareIntent ->
+                                runCatching { context.startActivity(shareIntent) }
+                            }
+                        },
+                        onExportSqlite = {
+                            viewModel.exportSqliteAndShare { shareIntent ->
+                                runCatching { context.startActivity(shareIntent) }
+                            }
+                        },
+                    )
+                }
+                composable(Routes.SETTINGS) {
+                    SettingsScreen(
+                        state = state,
+                        isSelfUpdateSupported = viewModel.isSelfUpdateSupported,
+                        onSetSpeedUnit = viewModel::setSpeedDisplayUnit,
+                        onSetTickerStyle = viewModel::setTickerStyle,
+                        onSetContentMode = viewModel::setContentMode,
+                        onSetLanguage = viewModel::setLanguage,
+                        onSetLaunchAtBoot = viewModel::setLaunchAtBoot,
+                        onStopMonitoring = viewModel::stopMonitoringService,
+                        onCheckUpdate = { viewModel.checkForUpdate(forceRefresh = true) },
+                        onDownloadInstallUpdate = { manifest ->
+                            viewModel.downloadAndInstallUpdate(manifest) {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(
+                                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                                Uri.parse("package:${context.packageName}"),
                                             )
-                                        }
+                                        )
                                     }
                                 }
-                            },
-                        )
-                    }
+                            }
+                        },
+                    )
+                }
+                composable(Routes.ISP_WEB_LOGIN) {
+                    IspWebLoginScreen(
+                        onBack = { navController.popBackStack() },
+                        onCapturedEvent = { ev -> viewModel.handleWebCaptureEvent(ev) },
+                    )
                 }
             }
         }

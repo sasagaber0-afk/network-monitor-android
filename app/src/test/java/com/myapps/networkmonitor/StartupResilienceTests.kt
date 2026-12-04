@@ -3,6 +3,7 @@ package com.myapps.networkmonitor
 import android.Manifest
 import android.app.AppOpsManager
 import android.content.Context
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.os.Looper
 import android.os.Process
@@ -16,6 +17,7 @@ import com.myapps.networkmonitor.core.model.VodafoneAccountState
 import com.myapps.networkmonitor.core.model.VodafoneOAuthSession
 import com.myapps.networkmonitor.service.NetworkMonitorService
 import com.myapps.networkmonitor.ui.MainViewModel
+import com.myapps.networkmonitor.ui.Routes
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -264,6 +266,44 @@ class StartupResilienceTests {
             assertTrue(serviceController.get().runtimeHub.uiState.value.isServiceRunning)
 
             serviceController.destroy()
+            activityController.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun `Scenario 11 - WebView portal route is declared inside NavHost and Analytics export works via FileProvider`() {
+        assertTrue(Routes.ISP_WEB_LOGIN in Routes.allRoutes)
+
+        val cwd = File(System.getProperty("user.dir") ?: ".")
+        val navAppFile = listOf(
+            File(cwd, "src/main/java/com/myapps/networkmonitor/ui/NetworkMonitorApp.kt"),
+            File(cwd, "app/src/main/java/com/myapps/networkmonitor/ui/NetworkMonitorApp.kt"),
+        ).firstOrNull { it.exists() }
+        assertNotNull("NetworkMonitorApp.kt must exist", navAppFile)
+        val navSource = navAppFile!!.readText()
+        assertTrue(
+            "Routes.ISP_WEB_LOGIN must be declared as a composable destination inside NavHost",
+            navSource.contains("composable(Routes.ISP_WEB_LOGIN)"),
+        )
+
+        val activityController = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = activityController.get()
+        try {
+            val vm = ViewModelProvider(activity)[MainViewModel::class.java]
+            idleUntilCompleted(vm.refreshKnownNetworksAndAnalytics())
+
+            val intents = mutableListOf<Intent>()
+            idleUntilCompleted(
+                vm.exportCsvAndShare { intents += it },
+                vm.exportSqliteAndShare { intents += it },
+            )
+            assertEquals(2, intents.size)
+            assertTrue(intents.all { it.action == Intent.ACTION_CHOOSER })
+            val exportsDir = File(activity.filesDir, "exports")
+            val exportedFiles = exportsDir.listFiles()?.toList().orEmpty()
+            assertTrue(exportedFiles.any { it.extension == "csv" && it.length() > 0L })
+            assertTrue(exportedFiles.any { it.extension == "db" && it.length() > 0L })
+        } finally {
             activityController.pause().stop().destroy()
         }
     }

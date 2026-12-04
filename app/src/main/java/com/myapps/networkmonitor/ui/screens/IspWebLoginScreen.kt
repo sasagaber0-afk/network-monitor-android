@@ -3,6 +3,7 @@ package com.myapps.networkmonitor.ui.screens
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.Uri
+import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -106,11 +107,18 @@ fun IspWebLoginScreen(
                             AndroidIspWebBridge.JS_INTERFACE_NAME,
                         )
                         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                            WebViewCompat.addDocumentStartJavaScript(
-                                wv,
-                                IspWebCaptureScript.CAPTURE_JS,
-                                ALLOWED_VODAFONE_ORIGINS,
-                            )
+                            runCatching {
+                                WebViewCompat.addDocumentStartJavaScript(
+                                    wv,
+                                    IspWebCaptureScript.CAPTURE_JS,
+                                    ALLOWED_VODAFONE_ORIGINS,
+                                )
+                            }.onFailure { err ->
+                                Log.w(
+                                    "IspWebLogin",
+                                    "Document-start JS unavailable (${err.javaClass.simpleName}); falling back to WebViewClient injection",
+                                )
+                            }
                         }
                         webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(

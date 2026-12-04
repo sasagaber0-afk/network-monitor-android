@@ -23,6 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -129,8 +130,15 @@ fun VodafoneScreen(
                         OutlinedTextField(warnMb, { warnMb = it }, label = { Text("Warning MB") }, modifier = Modifier.weight(1f))
                         OutlinedTextField(cutoffMb, { cutoffMb = it }, label = { Text("Auto-Cutoff MB") }, modifier = Modifier.weight(1f))
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Trigger Kill-Switch at Cutoff Threshold")
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Trigger Kill-Switch at Cutoff Threshold",
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        )
                         Switch(checked = autoKill, onCheckedChange = { autoKill = it })
                     }
                     Button(onClick = {
@@ -159,8 +167,15 @@ fun VodafoneScreen(
                     OutlinedTextField(tgChat, { tgChat = it }, label = { Text("Allowed Telegram Chat ID") }, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(cfUrl, { cfUrl = it }, label = { Text("Cloudflare Worker URL") }, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(cfSecret, { cfSecret = it }, label = { Text("Cloudflare API Secret") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Sync OAuth Bundle for 24/7 Cloud Refresh")
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Sync OAuth Bundle for 24/7 Cloud Refresh",
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        )
                         Switch(checked = syncBundle, onCheckedChange = { syncBundle = it })
                     }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

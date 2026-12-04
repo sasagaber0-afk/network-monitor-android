@@ -18,6 +18,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -101,8 +102,15 @@ fun SettingsScreen(
                         }
                     }
 
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Start Monitor Service Automatically on Boot")
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Start Monitor Service Automatically on Boot",
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        )
                         Switch(checked = prefs.launchAtBootEnabled, onCheckedChange = onSetLaunchAtBoot)
                     }
                     OutlinedButton(onClick = onStopMonitoring) {

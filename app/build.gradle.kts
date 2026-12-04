@@ -11,8 +11,8 @@ android {
     namespace = "com.myapps.networkmonitor"
     compileSdk = 35
 
-    val verName = providers.gradleProperty("versionName").orElse("1.0.1").get()
-    val verCode = providers.gradleProperty("versionCode").map(String::toInt).orElse(1000100).get()
+    val verName = providers.gradleProperty("versionName").orElse("1.0.2").get()
+    val verCode = providers.gradleProperty("versionCode").map(String::toInt).orElse(1000200).get()
 
     defaultConfig {
         applicationId = "com.myapps.networkmonitor"

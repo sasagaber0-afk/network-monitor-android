@@ -23,6 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -76,8 +77,12 @@ fun AppsAndVpnScreen(
         item {
             Card {
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Column {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
                             Text("Local VPN Firewall & Traffic Guard", style = MaterialTheme.typography.titleMedium)
                             Text(
                                 if (vpn.isRunning) "VPN Active • Blocked ${vpn.blockedPacketsCount} pkts"
@@ -87,10 +92,15 @@ fun AppsAndVpnScreen(
                         }
                         Switch(checked = vpn.isRunning, onCheckedChange = onToggleVpn)
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
                             if (vpn.proxyPort != null) "Local HTTP Proxy Active (127.0.0.1:${vpn.proxyPort})"
                             else "Local HTTP Proxy (:18890)",
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
                         )
                         Switch(checked = vpn.proxyPort != null, onCheckedChange = onToggleProxy)
                     }

@@ -154,26 +154,30 @@ class MainViewModel @Inject constructor(
     }
 
     fun refreshRouterDetails() = viewModelScope.launch {
-        val route = routeResolver.resolveCurrentRoute()
-        val gw = route?.gatewayIp ?: currentGatewayIp() ?: return@launch
-        val wifiNet = route?.physicalNetwork
-        val snap = hiLinkClient.fetchTelemetry(gw, wifiNetwork = wifiNet)
-        val urls = hiLinkClient.fetchBlockedWebsites(gw, wifiNetwork = wifiNet)
-        val netMode = hiLinkClient.fetchNetMode(gw, wifiNetwork = wifiNet)
-        val (rules, _) = hiLinkClient.fetchHardwareTimeRules(gw, wifiNetwork = wifiNet)
-        val leases = hiLinkClient.fetchStaticDhcpLeases(gw, wifiNetwork = wifiNet)
-        val sms = hiLinkClient.fetchSmsInbox(gw, wifiNetwork = wifiNet)
-        val perDev = snap?.let { hiLinkClient.fetchPerDeviceSiteBlocks(gw, it.devices, wifiNetwork = wifiNet) }.orEmpty()
-        runtimeHub.updateState {
-            it.copy(
-                routerSnapshot = snap ?: it.routerSnapshot,
-                routerBlockedWebsites = urls,
-                routerNetMode = netMode,
-                routerTimeRules = rules,
-                routerStaticLeases = leases,
-                routerSmsInbox = sms,
-                routerPerDeviceBlocks = perDev,
-            )
+        runCatching {
+            val route = routeResolver.resolveCurrentRoute()
+            val gw = route?.gatewayIp ?: currentGatewayIp() ?: return@launch
+            val wifiNet = route?.physicalNetwork
+            val snap = hiLinkClient.fetchTelemetry(gw, wifiNetwork = wifiNet)
+            val urls = hiLinkClient.fetchBlockedWebsites(gw, wifiNetwork = wifiNet)
+            val netMode = hiLinkClient.fetchNetMode(gw, wifiNetwork = wifiNet)
+            val (rules, _) = hiLinkClient.fetchHardwareTimeRules(gw, wifiNetwork = wifiNet)
+            val leases = hiLinkClient.fetchStaticDhcpLeases(gw, wifiNetwork = wifiNet)
+            val sms = hiLinkClient.fetchSmsInbox(gw, wifiNetwork = wifiNet)
+            val perDev = snap?.let { hiLinkClient.fetchPerDeviceSiteBlocks(gw, it.devices, wifiNetwork = wifiNet) }.orEmpty()
+            runtimeHub.updateState {
+                it.copy(
+                    routerSnapshot = snap ?: it.routerSnapshot,
+                    routerBlockedWebsites = urls,
+                    routerNetMode = netMode,
+                    routerTimeRules = rules,
+                    routerStaticLeases = leases,
+                    routerSmsInbox = sms,
+                    routerPerDeviceBlocks = perDev,
+                )
+            }
+        }.onFailure { err ->
+            setRouterMsg("Router refresh failed: ${err.message ?: err.javaClass.simpleName}")
         }
     }
 
@@ -409,22 +413,27 @@ class MainViewModel @Inject constructor(
 
     fun syncVodafoneNow() = viewModelScope.launch {
         runtimeHub.updateState { it.copy(vodafoneSyncInProgress = true) }
-        val cur = uiState.value.vodafoneState
-        val outcome = vodafoneEngine.syncVodafoneAccount(cur)
-        val next = cur.copy(
-            metadata = outcome.metadata,
-            oauthSession = outcome.updatedOAuthSession ?: cur.oauthSession,
-            lastSyncAtEpochSec = outcome.syncedAtEpochSec,
-            lastStatus = outcome.lastErrorMessage ?: "Synced ${outcome.succeededRequestCount}/${outcome.totalRequestCount}",
-            lastSyncHadAuthError = outcome.authFailureCount > 0,
-        )
-        runtimeHub.persistVodafoneState(next)
-        runtimeHub.updateState {
-            it.copy(
-                vodafoneSyncInProgress = false,
-                vodafoneEffectiveDataBytes = outcome.metadata.remainingDataBytes,
-                statusBannerMessage = outcome.lastErrorMessage ?: "Vodafone sync complete.",
+        try {
+            val cur = uiState.value.vodafoneState
+            val outcome = vodafoneEngine.syncVodafoneAccount(cur)
+            val next = cur.copy(
+                metadata = outcome.metadata,
+                oauthSession = outcome.updatedOAuthSession ?: cur.oauthSession,
+                lastSyncAtEpochSec = outcome.syncedAtEpochSec,
+                lastStatus = outcome.lastErrorMessage ?: "Synced ${outcome.succeededRequestCount}/${outcome.totalRequestCount}",
+                lastSyncHadAuthError = outcome.authFailureCount > 0,
             )
+            runtimeHub.persistVodafoneState(next)
+            runtimeHub.updateState {
+                it.copy(
+                    vodafoneEffectiveDataBytes = outcome.metadata.remainingDataBytes,
+                    statusBannerMessage = outcome.lastErrorMessage ?: "Vodafone sync complete.",
+                )
+            }
+        } catch (err: Throwable) {
+            setStatus("Vodafone sync error: ${err.message ?: err.javaClass.simpleName}")
+        } finally {
+            runtimeHub.updateState { it.copy(vodafoneSyncInProgress = false) }
         }
     }
 
@@ -537,48 +546,66 @@ class MainViewModel @Inject constructor(
     // MARK: - Quality, Analytics Export, Preferences & Self-Update
 
     fun runQualityProbe() = viewModelScope.launch {
-        val route = routeResolver.resolveCurrentRoute()
-        val lat = diagnosticsEngine.probeLatency(route?.gatewayIp, route?.physicalNetwork)
-        val ipInfo = diagnosticsEngine.fetchPublicIpInfo()
-        runtimeHub.updateState { it.copy(latencyStats = lat, publicIpInfo = ipInfo ?: it.publicIpInfo) }
+        runCatching {
+            val route = routeResolver.resolveCurrentRoute()
+            val lat = diagnosticsEngine.probeLatency(route?.gatewayIp, route?.physicalNetwork)
+            val ipInfo = diagnosticsEngine.fetchPublicIpInfo()
+            runtimeHub.updateState { it.copy(latencyStats = lat, publicIpInfo = ipInfo ?: it.publicIpInfo) }
+        }.onFailure { err ->
+            setStatus("Probe error: ${err.message ?: err.javaClass.simpleName}")
+        }
     }
 
     fun runCloudflareSpeedTest() = viewModelScope.launch {
         if (uiState.value.isSpeedTestRunning) return@launch
         runtimeHub.updateState { it.copy(isSpeedTestRunning = true) }
-        val finalRes = diagnosticsEngine.runSpeedTest { prog ->
-            runtimeHub.updateState { it.copy(speedTestResult = prog) }
+        try {
+            val finalRes = diagnosticsEngine.runSpeedTest { prog ->
+                runtimeHub.updateState { it.copy(speedTestResult = prog) }
+            }
+            runtimeHub.updateState { it.copy(speedTestResult = finalRes) }
+        } catch (err: Throwable) {
+            setStatus("Speed test error: ${err.message ?: err.javaClass.simpleName}")
+        } finally {
+            runtimeHub.updateState { it.copy(isSpeedTestRunning = false) }
         }
-        runtimeHub.updateState { it.copy(speedTestResult = finalRes, isSpeedTestRunning = false) }
     }
 
     fun exportCsvAndShare(onShareIntent: (Intent) -> Unit) = viewModelScope.launch {
-        val dir = File(context.filesDir, "exports").apply { mkdirs() }
-        val file = File(dir, "network_usage_${Instant.now().epochSecond}.csv")
-        val ok = analyticsEngine.exportCsvReport(file)
-        if (!ok) return@launch setStatus("Failed to export usage CSV.")
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val share = Intent(Intent.ACTION_SEND).apply {
-            type = "text/csv"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        runCatching {
+            val dir = File(context.filesDir, "exports").apply { mkdirs() }
+            val file = File(dir, "network_usage_${Instant.now().epochSecond}.csv")
+            val ok = analyticsEngine.exportCsvReport(file)
+            if (!ok) return@launch setStatus("Failed to export usage CSV.")
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val share = Intent(Intent.ACTION_SEND).apply {
+                type = "text/csv"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            setStatus("Exported usage CSV.")
+            onShareIntent(Intent.createChooser(share, "Export Usage CSV"))
+        }.onFailure { err ->
+            setStatus("Export CSV failed: ${err.message ?: err.javaClass.simpleName}")
         }
-        setStatus("Exported usage CSV.")
-        onShareIntent(Intent.createChooser(share, "Export Usage CSV"))
     }
 
     fun exportSqliteAndShare(onShareIntent: (Intent) -> Unit) = viewModelScope.launch {
-        val dir = File(context.filesDir, "exports").apply { mkdirs() }
-        val file = File(dir, "network_monitor_backup_${Instant.now().epochSecond}.db")
-        val ok = analyticsEngine.backupSqliteDatabase(context, file)
-        if (!ok) return@launch setStatus("Failed to export database backup.")
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val share = Intent(Intent.ACTION_SEND).apply {
-            type = "application/octet-stream"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        runCatching {
+            val dir = File(context.filesDir, "exports").apply { mkdirs() }
+            val file = File(dir, "network_monitor_backup_${Instant.now().epochSecond}.db")
+            val ok = analyticsEngine.backupSqliteDatabase(context, file)
+            if (!ok) return@launch setStatus("Failed to export database backup.")
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val share = Intent(Intent.ACTION_SEND).apply {
+                type = "application/octet-stream"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            onShareIntent(Intent.createChooser(share, "Share SQLite Backup"))
+        }.onFailure { err ->
+            setStatus("Database backup failed: ${err.message ?: err.javaClass.simpleName}")
         }
-        onShareIntent(Intent.createChooser(share, "Share SQLite Backup"))
     }
 
     fun setSpeedDisplayUnit(unit: SpeedDisplayUnit) = viewModelScope.launch { preferencesStore.setSpeedDisplayUnit(unit) }
