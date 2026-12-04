@@ -42,8 +42,10 @@ interface WidgetEntryPoint {
 class VodafoneGlanceWidget : GlanceAppWidget() {
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val state = runCatching {
-            EntryPointAccessors.fromApplication(context.applicationContext, WidgetEntryPoint::class.java)
-                .runtimeHub().uiState.value
+            val hub = EntryPointAccessors.fromApplication(context.applicationContext, WidgetEntryPoint::class.java)
+                .runtimeHub()
+            hub.ensureLoaded()
+            hub.uiState.value
         }.getOrDefault(DashboardUiState())
 
         provideContent {

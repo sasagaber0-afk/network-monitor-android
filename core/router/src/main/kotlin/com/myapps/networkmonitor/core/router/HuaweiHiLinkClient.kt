@@ -55,7 +55,9 @@ class HuaweiHiLinkClient @Inject constructor(
 ) {
     private val sessions = ConcurrentHashMap<String, GatewaySessionState>()
     private val sessionLocks = ConcurrentHashMap<String, Mutex>()
-    private val clientCache = ConcurrentHashMap<String, OkHttpClient>()
+    private val clientCacheLock = Any()
+    private var cachedNetworkKey: String? = null
+    private var cachedClient: OkHttpClient? = null
     private val testBaseUrls = ConcurrentHashMap<String, String>()
 
     /** For unit tests using MockWebServer against an arbitrary local port without lowering production SSRF guards. */
@@ -72,7 +74,18 @@ class HuaweiHiLinkClient @Inject constructor(
 
     private fun clientFor(wifiNetwork: Network?): OkHttpClient {
         val key = wifiNetwork?.toString() ?: "default"
-        return clientCache.getOrPut(key) { httpFactory.buildLanRouterClient(wifiNetwork) }
+        synchronized(clientCacheLock) {
+            val existing = cachedClient
+            if (existing != null && cachedNetworkKey == key) return existing
+            existing?.let { old ->
+                runCatching { old.connectionPool.evictAll() }
+                runCatching { old.dispatcher.executorService.shutdown() }
+            }
+            val created = httpFactory.buildLanRouterClient(wifiNetwork)
+            cachedNetworkKey = key
+            cachedClient = created
+            return created
+        }
     }
 
     suspend fun fetchTelemetry(
@@ -997,7 +1010,9 @@ class HuaweiHiLinkClient @Inject constructor(
         val baseUrl = resolveBaseUrl(gatewayIp) ?: return@withContext HttpXmlResponse(null, null)
         var res = getRawXml(baseUrl, routerKey, path, wifiNetwork)
         if (allowTokenRefresh && res.errorCode in setOf("125002", "125003")) {
-            refreshSessionAndToken(baseUrl, routerKey, wifiNetwork)
+            lockFor(routerKey).withLock {
+                refreshSessionAndToken(baseUrl, routerKey, wifiNetwork)
+            }
             res = getRawXml(baseUrl, routerKey, path, wifiNetwork)
         }
         res

@@ -22,7 +22,7 @@ class GitHubReleaseUpdaterTest {
     private val pinnedCert = "29dc0bee8201c37a21d14869964254c70d251d21de0b9364187136eb609fb688"
 
     @Test
-    fun `conditional ETag 304 caches manifest and SHA-256 verification catches tampering`() = runTest {
+    fun `updater enforces ETag 304, fail-closed signature check, SHA-256, HTTPS, and path traversal guards`() = runTest {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val apkBytes = "FAKE-APK-BINARY-PAYLOAD-0123456789".toByteArray()
         val expectedSha = MessageDigest.getInstance("SHA-256").digest(apkBytes)
@@ -30,6 +30,7 @@ class GitHubReleaseUpdaterTest {
 
         val server = MockWebServer()
         var manifestCalls = 0
+        var got304 = false
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val p = request.path ?: ""
@@ -37,6 +38,7 @@ class GitHubReleaseUpdaterTest {
                     p == "/version.json" -> {
                         manifestCalls++
                         if (request.getHeader("If-None-Match") == "\"v2-etag\"") {
+                            got304 = true
                             MockResponse().setResponseCode(304)
                         } else {
                             MockResponse()
@@ -71,21 +73,34 @@ class GitHubReleaseUpdaterTest {
             val secondCheck = updater.checkForUpdate(forceRefresh = false)
             assertTrue(secondCheck is UpdateCheckResult.UpdateAvailable)
             assertEquals(2, manifestCalls)
+            assertTrue(got304)
 
             val manifest = (firstCheck as UpdateCheckResult.UpdateAvailable).manifest
             val destDir = File(ctx.cacheDir, "update-test").apply { deleteRecursively() }
 
-            // Clean SHA-256 passes
+            // 1. Default fail-closed signature verifier MUST reject fake non-APK payload
+            val failClosedRes = updater.downloadAndVerifyApk(manifest, destDir)
+            assertTrue(failClosedRes.isFailure)
+
+            // 2. Path traversal filename MUST be rejected before download
+            val traversalRes = updater.downloadAndVerifyApk(manifest.copy(apkFileName = "../../evil.apk"), destDir)
+            assertTrue(traversalRes.isFailure)
+
+            // 3. Non-HTTPS non-loopback download URL MUST be rejected
+            val httpRes = updater.downloadAndVerifyApk(manifest.copy(downloadUrl = "http://evil.example/app.apk"), destDir)
+            assertTrue(httpRes.isFailure)
+
+            // 4. With valid signature verifier hook, clean SHA-256 passes and tampered SHA-256 fails
+            updater.signatureVerifierOverrideForTests = {}
             val goodRes = updater.downloadAndVerifyApk(manifest, destDir)
             assertTrue(goodRes.isSuccess)
             assertEquals(apkBytes.size.toLong(), goodRes.getOrThrow().length())
 
-            // Tampered SHA-256 MUST fail and delete file
             val badManifest = manifest.copy(apkSha256 = "0".repeat(64))
             val badRes = updater.downloadAndVerifyApk(badManifest, destDir)
             assertTrue(badRes.isFailure)
 
-            // Untrusted signing cert pin MUST fail check
+            // 5. Untrusted signing cert pin MUST fail check
             val evilServer = MockWebServer()
             evilServer.enqueue(
                 MockResponse().setBody(

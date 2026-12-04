@@ -101,10 +101,10 @@ class MainViewModel @Inject constructor(
         setStatus("Saved monthly quota settings.")
     }
 
-    fun refreshKnownNetworksAndAnalytics(selectedNetId: String? = null) = viewModelScope.launch {
+    fun refreshKnownNetworksAndAnalytics(selectedNetId: String? = null, daysBack: Int = 30) = viewModelScope.launch {
         val nets = repository.db.networkDao().getAll()
         val targetId = selectedNetId ?: uiState.value.activeNetwork?.fingerprintId ?: nets.firstOrNull()?.id
-        val series = if (targetId != null) analyticsEngine.buildDailyUsageSeries(targetId, 30) else emptyList()
+        val series = if (targetId != null) analyticsEngine.buildDailyUsageSeries(targetId, daysBack) else emptyList()
         val netEntity = targetId?.let { id -> nets.firstOrNull { it.id == id } }
         val quotaBytes = netEntity?.monthlyQuotaBytes
         val forecast = if (quotaBytes != null && targetId != null) {
@@ -116,6 +116,20 @@ class MainViewModel @Inject constructor(
             UsageAnalyticsEngine.forecastCycle(uiState.value.cycleUsedBytes, quotaBytes, elapsedSec, totalSec)
         } else null
         runtimeHub.updateState { it.copy(knownNetworks = nets, dailyUsageSeries = series, quotaForecast = forecast) }
+    }
+
+    fun deleteSavedNetwork(networkId: String) = viewModelScope.launch {
+        repository.db.networkDao().deleteById(networkId)
+        refreshKnownNetworksAndAnalytics()
+        setStatus("Deleted saved network profile.")
+    }
+
+    fun stopMonitoringService() {
+        val svc = Intent(context, com.myapps.networkmonitor.service.NetworkMonitorService::class.java).apply {
+            action = com.myapps.networkmonitor.service.NetworkMonitorService.ACTION_STOP
+        }
+        runCatching { context.startService(svc) }
+        setStatus("Monitoring service stopping.")
     }
 
     // MARK: - Router Actions (Huawei B535 / HiLink)
@@ -448,11 +462,7 @@ class MainViewModel @Inject constructor(
 
     fun setGuardMode(mode: VodafoneGatewayMode, customBlockedDomains: List<String> = uiState.value.vodafoneState.gatewayConfig.customBlockedDomains) =
         viewModelScope.launch {
-            runtimeHub.setGatewayModeAndNotify(mode)
-            val next = uiState.value.vodafoneState.let {
-                it.copy(gatewayConfig = it.gatewayConfig.copy(mode = mode, customBlockedDomains = customBlockedDomains))
-            }
-            runtimeHub.persistVodafoneState(next)
+            runtimeHub.setGatewayModeAndNotify(mode, customBlockedDomains)
             vpnController.setGuardMode(mode, customBlockedDomains)
         }
 

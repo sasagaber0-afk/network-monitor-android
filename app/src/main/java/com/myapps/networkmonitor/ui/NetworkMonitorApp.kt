@@ -196,7 +196,10 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
                             state = state,
                             onRequestPermissions = {
                                 val reqs = buildList {
-                                    if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+                                    if (Build.VERSION.SDK_INT >= 33) {
+                                        add(Manifest.permission.POST_NOTIFICATIONS)
+                                        add(Manifest.permission.NEARBY_WIFI_DEVICES)
+                                    }
                                     add(Manifest.permission.ACCESS_FINE_LOCATION)
                                 }.toTypedArray()
                                 permLauncher.launch(reqs)
@@ -279,8 +282,9 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
                     composable(Routes.ANALYTICS) {
                         AnalyticsScreen(
                             state = state,
-                            onSelectNetwork = { id -> viewModel.refreshKnownNetworksAndAnalytics(id) },
+                            onSelectNetwork = { id, days -> viewModel.refreshKnownNetworksAndAnalytics(id, days) },
                             onSetMonthlyQuota = viewModel::setMonthlyQuota,
+                            onDeleteNetwork = viewModel::deleteSavedNetwork,
                             onExportCsv = {
                                 viewModel.exportCsvAndShare { shareIntent -> context.startActivity(shareIntent) }
                             },
@@ -298,6 +302,7 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
                             onSetContentMode = viewModel::setContentMode,
                             onSetLanguage = viewModel::setLanguage,
                             onSetLaunchAtBoot = viewModel::setLaunchAtBoot,
+                            onStopMonitoring = viewModel::stopMonitoringService,
                             onCheckUpdate = { viewModel.checkForUpdate(forceRefresh = true) },
                             onDownloadInstallUpdate = { manifest ->
                                 viewModel.downloadAndInstallUpdate(manifest) {

@@ -122,6 +122,7 @@ class UsageAccumulator(
     private val onLoadLifetimeBytes: suspend (String) -> Pair<Long, Long>,
 ) {
     private val mutex = Mutex()
+    private val flushMutex = Mutex()
     private val buffer = linkedMapOf<BucketKey, MutableDelta>()
     private var uncommittedIn = 0L
     private var uncommittedOut = 0L
@@ -154,10 +155,11 @@ class UsageAccumulator(
     }
 
     suspend fun setActiveNetwork(network: NetworkIdentity?) {
-        val handoverFlushNeeded = mutex.withLock {
-            val changed = activeNetwork?.fingerprintId != network?.fingerprintId
-            changed && (uncommittedIn + uncommittedOut) > 0L
+        val (sameNetwork, handoverFlushNeeded) = mutex.withLock {
+            val same = activeNetwork?.fingerprintId == network?.fingerprintId
+            same to (!same && (uncommittedIn + uncommittedOut) > 0L)
         }
+        if (sameNetwork) return
         if (handoverFlushNeeded) {
             runCatching { flush(FlushTrigger.NETWORK_HANDOVER) }
         }
@@ -210,14 +212,15 @@ class UsageAccumulator(
         activeLifetimeIn to activeLifetimeOut
     }
 
-    suspend fun flush(@Suppress("UNUSED_PARAMETER") trigger: FlushTrigger = FlushTrigger.MANUAL) {
+    suspend fun flush(@Suppress("UNUSED_PARAMETER") trigger: FlushTrigger = FlushTrigger.MANUAL) = flushMutex.withLock {
         val snapshot = mutex.withLock {
-            if (buffer.isEmpty()) return
+            if (buffer.isEmpty()) return@withLock emptyList()
             buffer.entries.map { (k, v) ->
                 HourlyUsageDelta(k.networkId, k.bucketStartEpochSec, v.bytesIn, v.bytesOut)
             }
         }
-        // Perform SQLite commit outside lock; retain buffer untouched if commit throws!
+        if (snapshot.isEmpty()) return@withLock
+        // Perform SQLite commit outside RAM lock, serialized by flushMutex so deltas are never double-committed!
         onFlushBuckets(snapshot)
 
         mutex.withLock {

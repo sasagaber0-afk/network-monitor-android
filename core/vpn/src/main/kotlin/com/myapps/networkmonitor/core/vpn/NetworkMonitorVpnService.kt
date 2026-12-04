@@ -1,12 +1,18 @@
 package com.myapps.networkmonitor.core.vpn
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.myapps.networkmonitor.core.model.AppRuleRecord
 import com.myapps.networkmonitor.core.model.VodafoneGatewayMode
 import dagger.Module
@@ -21,6 +27,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,10 +39,14 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URI
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -70,7 +81,14 @@ class VpnGuardController @Inject constructor(
     }
 
     fun setGuardMode(mode: VodafoneGatewayMode, customBlockedDomains: List<String> = _snapshot.value.customBlockedDomains) {
+        val prevMode = _snapshot.value.mode
         _snapshot.update { it.copy(mode = mode, customBlockedDomains = customBlockedDomains) }
+        if (_snapshot.value.isRunning && prevMode != mode) {
+            val intent = Intent(context, NetworkMonitorVpnService::class.java).apply {
+                action = NetworkMonitorVpnService.ACTION_RECONFIGURE
+            }
+            runCatching { ContextCompat.startForegroundService(context, intent) }
+        }
     }
 
     fun prepareVpnIntent(): Intent? = VpnService.prepare(context)
@@ -79,14 +97,14 @@ class VpnGuardController @Inject constructor(
         val intent = Intent(context, NetworkMonitorVpnService::class.java).apply {
             action = NetworkMonitorVpnService.ACTION_START
         }
-        context.startService(intent)
+        runCatching { ContextCompat.startForegroundService(context, intent) }
     }
 
     fun stopVpnService() {
         val intent = Intent(context, NetworkMonitorVpnService::class.java).apply {
             action = NetworkMonitorVpnService.ACTION_STOP
         }
-        context.startService(intent)
+        runCatching { context.startService(intent) }
     }
 
     fun startLocalProxy(port: Int = 18890, listenOnLan: Boolean = false): Int {
@@ -156,15 +174,17 @@ class LocalHttpProxyServer(
 ) {
     private var serverSocket: ServerSocket? = null
     private val running = AtomicBoolean(false)
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var scope: CoroutineScope? = null
 
     fun start(port: Int = 18890, listenOnLan: Boolean = false): Int {
         if (running.get()) return serverSocket?.localPort ?: port
         val bindAddr = if (listenOnLan) InetAddress.getByName("0.0.0.0") else InetAddress.getByName("127.0.0.1")
         val ss = ServerSocket(port, 64, bindAddr)
+        val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         serverSocket = ss
+        scope = newScope
         running.set(true)
-        scope.launch {
+        newScope.launch {
             while (running.get() && isActive) {
                 val client = runCatching { ss.accept() }.getOrNull() ?: break
                 launch { handleClient(client) }
@@ -177,38 +197,43 @@ class LocalHttpProxyServer(
         running.set(false)
         runCatching { serverSocket?.close() }
         serverSocket = null
-        scope.cancel()
+        scope?.cancel()
+        scope = null
     }
 
-    private fun handleClient(client: Socket) {
-        client.use { sock ->
-            sock.soTimeout = 10_000
-            val input = BufferedInputStream(sock.getInputStream())
-            val output = sock.getOutputStream()
-            val headerBlock = readHeaders(input) ?: return
-            val lines = headerBlock.split("\r\n")
-            val reqLine = lines.firstOrNull() ?: return
-            val parts = reqLine.split(' ')
-            if (parts.size < 2) return
-            val method = parts[0].uppercase()
-            val target = parts[1]
+    private suspend fun handleClient(client: Socket) {
+        runCatching {
+            client.use { sock ->
+                sock.soTimeout = 10_000
+                val input = BufferedInputStream(sock.getInputStream())
+                val output = sock.getOutputStream()
+                val headerBlock = readHeaders(input) ?: return
+                val lines = headerBlock.split("\r\n")
+                val reqLine = lines.firstOrNull() ?: return
+                val parts = reqLine.split(' ')
+                if (parts.size < 2) return
+                val method = parts[0].uppercase()
+                val target = parts[1]
 
-            val hostHeader = lines.firstOrNull { it.lowercase().startsWith("host:") }
-                ?.substringAfter(':')?.trim()?.substringBefore(':')
-            val rawHost = if (method == "CONNECT") target.substringBefore(':') else (hostHeader ?: extractHostFromUrl(target))
-            val port = if (method == "CONNECT") target.substringAfter(':', "443").toIntOrNull() ?: 443 else 80
+                val (rawHost, port) = parseTargetHostAndPort(method, target, lines)
+                val (mode, customDomains) = policyProvider()
+                val decision = VodafoneGuardPolicyEngine.evaluateHostPolicy(
+                    rawHost = rawHost.orEmpty(),
+                    mode = mode,
+                    customBlockedDomains = customDomains,
+                    allowLoopback = false,
+                )
+                if (!decision.allowed || rawHost.isNullOrBlank()) {
+                    onDomainTraffic(rawHost ?: "unknown", 0L, true)
+                    output.write(
+                        "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\nBlocked by Vodafone Guard (${decision.reason})".toByteArray()
+                    )
+                    output.flush()
+                    return
+                }
 
-            val (mode, customDomains) = policyProvider()
-            val decision = VodafoneGuardPolicyEngine.evaluateHostPolicy(rawHost.orEmpty(), mode, customDomains)
-            if (!decision.allowed || rawHost.isNullOrBlank()) {
-                onDomainTraffic(rawHost ?: "unknown", 0L, true)
-                output.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\nBlocked by Vodafone Guard (${decision.reason})".toByteArray())
-                output.flush()
-                return
-            }
-
-            runCatching {
-                Socket(rawHost, port).use { upstream ->
+                Socket().use { upstream ->
+                    upstream.connect(InetSocketAddress(rawHost, port), 10_000)
                     upstream.soTimeout = 15_000
                     if (method == "CONNECT") {
                         output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
@@ -223,17 +248,50 @@ class LocalHttpProxyServer(
         }
     }
 
-    private fun relayBidirectional(
+    private fun parseTargetHostAndPort(method: String, target: String, lines: List<String>): Pair<String?, Int> {
+        if (method == "CONNECT") {
+            return if (target.startsWith("[")) {
+                val closeIdx = target.indexOf(']')
+                val host = if (closeIdx > 1) target.substring(1, closeIdx) else null
+                val port = target.substringAfter("]:", "443").toIntOrNull() ?: 443
+                host to port
+            } else {
+                val host = target.substringBefore(':').takeIf { it.isNotBlank() }
+                val port = target.substringAfter(':', "443").toIntOrNull() ?: 443
+                host to port
+            }
+        }
+        val uri = runCatching { URI(target) }.getOrNull()
+        if (uri?.host != null) {
+            val defaultPort = if (uri.scheme.equals("https", true)) 443 else 80
+            val p = if (uri.port > 0) uri.port else defaultPort
+            return uri.host to p
+        }
+        val hostHeaderVal = lines.firstOrNull { it.lowercase().startsWith("host:") }?.substringAfter(':')?.trim()
+        if (hostHeaderVal.isNullOrBlank()) return null to 80
+        return if (hostHeaderVal.startsWith("[")) {
+            val closeIdx = hostHeaderVal.indexOf(']')
+            val h = if (closeIdx > 1) hostHeaderVal.substring(1, closeIdx) else null
+            val p = hostHeaderVal.substringAfter("]:", "80").toIntOrNull() ?: 80
+            h to p
+        } else {
+            val h = hostHeaderVal.substringBefore(':')
+            val p = hostHeaderVal.substringAfter(':', "80").toIntOrNull() ?: 80
+            h to p
+        }
+    }
+
+    private suspend fun relayBidirectional(
         host: String,
         clientIn: InputStream,
         clientOut: OutputStream,
         upIn: InputStream,
         upOut: OutputStream,
-    ) {
-        val cToU = Thread { pipe(host, clientIn, upOut) }
-        cToU.start()
-        pipe(host, upIn, clientOut)
-        runCatching { cToU.join(1000) }
+    ) = coroutineScope {
+        val job1 = launch(Dispatchers.IO) { pipe(host, clientIn, upOut) }
+        val job2 = launch(Dispatchers.IO) { pipe(host, upIn, clientOut) }
+        job1.join()
+        job2.join()
     }
 
     private fun pipe(host: String, input: InputStream, output: OutputStream) {
@@ -263,9 +321,6 @@ class LocalHttpProxyServer(
         }
         return null
     }
-
-    private fun extractHostFromUrl(url: String): String? =
-        runCatching { java.net.URI(url).host }.getOrNull()
 }
 
 @EntryPoint
@@ -274,10 +329,24 @@ interface VpnServiceEntryPoint {
     fun vpnGuardController(): VpnGuardController
 }
 
+/**
+ * Safe non-root Android VpnService implementing:
+ * - MONITOR / DATA_SAVER: DNS-intercept TUN (10.88.0.1/32) forwarding allowed DNS queries via
+ *   `protect(DatagramSocket)` while keeping all non-DNS TCP/UDP traffic on native kernel sockets
+ *   (zero connectivity breakage!), returning RFC 1035 NXDOMAIN for blocked domains/apps.
+ * - KILL_SWITCH: Fail-closed 0.0.0.0/0 + ::/0 blackhole TUN excluding NetworkMonitor itself
+ *   (and Telegram if installed) so Vodafone sync & Telegram alerts remain live while blocking all other apps.
+ */
 class NetworkMonitorVpnService : VpnService() {
     companion object {
         const val ACTION_START = "com.myapps.networkmonitor.vpn.START"
+        const val ACTION_RECONFIGURE = "com.myapps.networkmonitor.vpn.RECONFIGURE"
         const val ACTION_STOP = "com.myapps.networkmonitor.vpn.STOP"
+        private const val VPN_CHANNEL_ID = "nm_vpn_guard"
+        private const val NOTIF_ID_VPN = 1002
+        private const val SYNTHETIC_VPN_CLIENT_IP = "10.88.0.2"
+        private const val SYNTHETIC_VPN_DNS_IP = "10.88.0.1"
+        private val UPSTREAM_DNS_SERVERS = listOf("1.1.1.1", "185.228.168.168")
     }
 
     private var tunInterface: ParcelFileDescriptor? = null
@@ -289,13 +358,27 @@ class NetworkMonitorVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopVpn()
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopVpn()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_RECONFIGURE -> {
+                stopVpn()
+                startVpn()
+            }
+            else -> startVpn()
         }
-        startVpn()
         return START_STICKY
+    }
+
+    override fun onRevoke() {
+        stopVpn()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        super.onRevoke()
     }
 
     override fun onDestroy() {
@@ -306,67 +389,182 @@ class NetworkMonitorVpnService : VpnService() {
 
     private fun startVpn() {
         if (tunInterface != null) return
+        val mode = controller.snapshot.value.mode
+        if (mode == VodafoneGatewayMode.BYPASS) {
+            stopVpn()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+
+        promoteToForeground(mode)
+
         val builder = Builder()
-            .setSession("NetworkMonitor Guard VPN")
+            .setSession("NetworkMonitor Guard (${mode.wireValue})")
             .setMtu(1500)
-            .addAddress("10.88.0.2", 30)
-            .addAddress("fd00:88::2", 126)
-            .addRoute("0.0.0.0", 0)
-            .addRoute("::", 0)
-            .addDnsServer("185.228.168.168")
+            .addAddress(SYNTHETIC_VPN_CLIENT_IP, 30)
+            .addDnsServer(SYNTHETIC_VPN_DNS_IP)
+
+        // Never route NetworkMonitor itself into TUN so Vodafone API / Cloudflare / Router / Telegram keep working
         runCatching { builder.addDisallowedApplication(packageName) }
 
-        val pfd = runCatching { builder.establish() }.getOrNull() ?: return
+        if (mode == VodafoneGatewayMode.KILL_SWITCH) {
+            builder.addAddress("fd00:88::2", 126)
+            builder.addRoute("0.0.0.0", 0)
+            builder.addRoute("::", 0)
+            // Keep Telegram Messenger reachable during emergency cutoff if installed
+            runCatching { builder.addDisallowedApplication("org.telegram.messenger") }
+        } else {
+            // Route ONLY synthetic DNS endpoint 10.88.0.1/32 into TUN so normal TCP/UDP/QUIC flows stay native
+            builder.addRoute(SYNTHETIC_VPN_DNS_IP, 32)
+        }
+
+        val pfd = runCatching { builder.establish() }.getOrNull() ?: run {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
         tunInterface = pfd
         controller.setVpnRunning(true)
 
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         readerJob = serviceScope.launch {
-            FileInputStream(pfd.fileDescriptor).use { input ->
-                val out = FileOutputStream(pfd.fileDescriptor)
+            runTunLoop(pfd, cm)
+        }
+    }
+
+    private suspend fun runTunLoop(pfd: ParcelFileDescriptor, cm: ConnectivityManager) {
+        FileInputStream(pfd.fileDescriptor).use { input ->
+            FileOutputStream(pfd.fileDescriptor).use { output ->
                 val packet = ByteArray(32_768)
-                while (isActive) {
+                while (serviceScope.isActive) {
                     val len = runCatching { input.read(packet) }.getOrDefault(-1)
                     if (len < 0) break
-                    val parsed = if (len > 0) PacketInspector.parseIpPacket(packet, len) else null
-                    if (parsed != null) {
-                        val uid = resolveOwnerUid(cm, parsed)
-                        val pkg = uid?.let { controller.resolvePackageForUid(it) }
-                        val hostHint = when {
-                            parsed.dstPort == 53 && parsed.protocol == ParsedIpPacket.PROTO_UDP ->
-                                PacketInspector.extractDnsQueryDomain(packet, parsed.payloadOffset, parsed.payloadLength)
-                            parsed.dstPort == 443 && parsed.protocol == ParsedIpPacket.PROTO_TCP ->
-                                PacketInspector.extractTlsSniHostname(packet, parsed.payloadOffset, parsed.payloadLength)
-                            else -> null
-                        }
+                    if (len == 0) continue
 
-                        val snap = controller.snapshot.value
+                    val parsed = PacketInspector.parseIpPacket(packet, len) ?: continue
+                    val uid = resolveOwnerUid(cm, parsed)
+                    val pkg = uid?.let { controller.resolvePackageForUid(it) }
+                    val snap = controller.snapshot.value
+
+                    if (snap.mode == VodafoneGatewayMode.KILL_SWITCH) {
+                        // Fail-closed: drop all non-whitelisted traffic without echoing back into TUN
+                        val hostHint = if (parsed.dstPort == 53 && parsed.protocol == ParsedIpPacket.PROTO_UDP) {
+                            PacketInspector.extractDnsQueryDomain(packet, parsed.payloadOffset, parsed.payloadLength)
+                        } else {
+                            null
+                        }
+                        if (hostHint != null && VodafoneGuardPolicyEngine.isWhitelistedHost(hostHint)) {
+                            forwardDnsPacket(packet, parsed, hostHint, uid, output)
+                        } else {
+                            controller.recordDomainTraffic(hostHint ?: (pkg ?: "uid:${uid ?: -1}"), len.toLong(), blocked = true)
+                        }
+                        continue
+                    }
+
+                    // MONITOR / DATA_SAVER DNS-intercept path
+                    if (parsed.ipVersion == 4 && parsed.protocol == ParsedIpPacket.PROTO_UDP && parsed.dstPort == 53) {
+                        val domain = PacketInspector.extractDnsQueryDomain(packet, parsed.payloadOffset, parsed.payloadLength)
                         val decision = VodafoneGuardPolicyEngine.evaluatePacketPolicy(
                             uid = uid,
                             packageName = pkg,
                             rulesByApp = controller.rulesByPackage,
                             mode = snap.mode,
-                            hostHeaderOrSni = hostHint,
-                            dstPort = parsed.dstPort,
+                            hostHeaderOrSni = domain,
+                            dstPort = 53,
                             customBlockedDomains = snap.customBlockedDomains,
                             packetBytes = len,
                             shaper = controller.shaper,
                         )
-
-                        if (uid != null && decision.allowed) {
-                            controller.recordUidPacket(uid, 0L, len.toLong())
-                        }
-                        if (!decision.allowed && hostHint != null) {
-                            controller.recordDomainTraffic(hostHint, len.toLong(), blocked = true)
-                        } else if (!decision.allowed) {
-                            controller.recordDomainTraffic("uid:${uid ?: -1}", len.toLong(), blocked = true)
-                        }
-                        if (decision.allowed) {
-                            runCatching { out.write(packet, 0, len) }
+                        if (!decision.allowed) {
+                            controller.recordDomainTraffic(domain ?: (pkg ?: "blocked-dns"), len.toLong(), blocked = true)
+                            val nxDns = PacketInspector.buildDnsNxDomainResponse(packet, parsed.payloadOffset, parsed.payloadLength)
+                            val srcPort = parsed.srcPort
+                            if (nxDns != null && srcPort != null && parsed.srcAddress is Inet4Address && parsed.dstAddress is Inet4Address) {
+                                val replyPkt = PacketInspector.buildIpv4UdpPacket(
+                                    srcIp = parsed.dstAddress.address,
+                                    dstIp = parsed.srcAddress.address,
+                                    srcPort = 53,
+                                    dstPort = srcPort,
+                                    udpPayload = nxDns,
+                                )
+                                runCatching { output.write(replyPkt) }
+                            }
+                        } else {
+                            forwardDnsPacket(packet, parsed, domain ?: "dns", uid, output)
                         }
                     }
                 }
             }
+        }
+    }
+
+    private fun forwardDnsPacket(
+        rawPacket: ByteArray,
+        parsed: ParsedIpPacket,
+        domainLabel: String,
+        uid: Int?,
+        tunOutput: FileOutputStream,
+    ) {
+        val srcPort = parsed.srcPort ?: return
+        if (parsed.srcAddress !is Inet4Address || parsed.dstAddress !is Inet4Address) return
+        if (parsed.payloadLength <= 0 || parsed.payloadOffset + parsed.payloadLength > rawPacket.size) return
+        val dnsQuery = rawPacket.copyOfRange(parsed.payloadOffset, parsed.payloadOffset + parsed.payloadLength)
+
+        val responseDns = queryUpstreamDnsProtected(dnsQuery) ?: return
+        val replyPkt = PacketInspector.buildIpv4UdpPacket(
+            srcIp = parsed.dstAddress.address,
+            dstIp = parsed.srcAddress.address,
+            srcPort = 53,
+            dstPort = srcPort,
+            udpPayload = responseDns,
+        )
+        runCatching { tunOutput.write(replyPkt) }
+        controller.recordDomainTraffic(domainLabel, (dnsQuery.size + responseDns.size).toLong(), blocked = false)
+        if (uid != null) {
+            controller.recordUidPacket(uid, responseDns.size.toLong(), dnsQuery.size.toLong())
+        }
+    }
+
+    private fun queryUpstreamDnsProtected(dnsQuery: ByteArray): ByteArray? {
+        for (upstream in UPSTREAM_DNS_SERVERS) {
+            val reply = runCatching {
+                DatagramSocket().use { sock ->
+                    if (!protect(sock)) return@use null
+                    sock.soTimeout = 2000
+                    val addr = InetAddress.getByName(upstream)
+                    sock.send(DatagramPacket(dnsQuery, dnsQuery.size, addr, 53))
+                    val recvBuf = ByteArray(1500)
+                    val recvPkt = DatagramPacket(recvBuf, recvBuf.size)
+                    sock.receive(recvPkt)
+                    recvBuf.copyOf(recvPkt.length)
+                }
+            }.getOrNull()
+            if (reply != null && reply.isNotEmpty()) return reply
+        }
+        return null
+    }
+
+    private fun promoteToForeground(mode: VodafoneGatewayMode) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.createNotificationChannel(
+                NotificationChannel(VPN_CHANNEL_ID, "Local VPN Guard", NotificationManager.IMPORTANCE_LOW).apply {
+                    setShowBadge(false)
+                }
+            )
+        }
+        val notif: Notification = NotificationCompat.Builder(this, VPN_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setContentTitle("NetworkMonitor VPN Guard")
+            .setContentText("Active Mode: ${mode.arabicLabel}")
+            .setOngoing(true)
+            .setSilent(true)
+            .build()
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIF_ID_VPN, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF_ID_VPN, notif)
         }
     }
 

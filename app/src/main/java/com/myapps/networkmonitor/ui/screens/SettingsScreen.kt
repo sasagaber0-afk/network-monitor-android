@@ -14,6 +14,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -38,6 +39,7 @@ fun SettingsScreen(
     onSetContentMode: (MenuBarContentMode) -> Unit,
     onSetLanguage: (String) -> Unit,
     onSetLaunchAtBoot: (Boolean) -> Unit,
+    onStopMonitoring: () -> Unit,
     onCheckUpdate: () -> Unit,
     onDownloadInstallUpdate: (ReleaseManifest) -> Unit,
 ) {
@@ -102,6 +104,9 @@ fun SettingsScreen(
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("Start Monitor Service Automatically on Boot")
                         Switch(checked = prefs.launchAtBootEnabled, onCheckedChange = onSetLaunchAtBoot)
+                    }
+                    OutlinedButton(onClick = onStopMonitoring) {
+                        Text("Stop Background Monitoring Service")
                     }
                 }
             }

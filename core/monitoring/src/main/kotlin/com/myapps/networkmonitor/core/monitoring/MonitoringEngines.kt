@@ -361,8 +361,9 @@ data class RouterTrafficCounters(
 class UPnPRouterTrafficProbe @Inject constructor(
     @ApplicationContext private val context: Context,
 ) {
-    private val failedDiscoveryUntilMs = mutableMapOf<String, Long>()
+    private val failedDiscoveryUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .proxy(java.net.Proxy.NO_PROXY)
         .connectTimeout(2500, java.util.concurrent.TimeUnit.MILLISECONDS)
         .readTimeout(4000, java.util.concurrent.TimeUnit.MILLISECONDS)
         .build()
@@ -465,36 +466,39 @@ class UPnPRouterTrafficProbe @Inject constructor(
         val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         val lock = wifi.createMulticastLock("nm-ssdp-lock").apply { setReferenceCounted(false) }
         val found = mutableListOf<String>()
-        runCatching {
+        try {
             lock.acquire()
-            val payload = (
-                "M-SEARCH * HTTP/1.1\r\n" +
-                    "HOST: 239.255.255.250:1900\r\n" +
-                    "MAN: \"ssdp:discover\"\r\n" +
-                    "MX: 1\r\n" +
-                    "ST: urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1\r\n\r\n"
-                ).toByteArray(Charsets.UTF_8)
-            DatagramSocket().use { socket ->
-                socket.soTimeout = 1000
-                for (ip in listOf(gatewayIp, "239.255.255.250")) {
-                    socket.send(DatagramPacket(payload, payload.size, InetAddress.getByName(ip), 1900))
-                }
-                val buf = ByteArray(4096)
-                val pkt = DatagramPacket(buf, buf.size)
-                socket.receive(pkt)
-                val msg = String(buf, 0, pkt.length, Charsets.UTF_8)
-                for (line in msg.split("\r\n")) {
-                    if (line.trim().lowercase().startsWith("location:")) {
-                        val loc = line.substringAfter(':').trim()
-                        val host = runCatching { URI(loc).host }.getOrNull()
-                        if (host == null || PrivateIpGuard.isPrivateLocalIPv4(host)) {
-                            found += loc
+            runCatching {
+                val payload = (
+                    "M-SEARCH * HTTP/1.1\r\n" +
+                        "HOST: 239.255.255.250:1900\r\n" +
+                        "MAN: \"ssdp:discover\"\r\n" +
+                        "MX: 1\r\n" +
+                        "ST: urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1\r\n\r\n"
+                    ).toByteArray(Charsets.UTF_8)
+                DatagramSocket().use { socket ->
+                    socket.soTimeout = 1000
+                    for (ip in listOf(gatewayIp, "239.255.255.250")) {
+                        socket.send(DatagramPacket(payload, payload.size, InetAddress.getByName(ip), 1900))
+                    }
+                    val buf = ByteArray(4096)
+                    val pkt = DatagramPacket(buf, buf.size)
+                    socket.receive(pkt)
+                    val msg = String(buf, 0, pkt.length, Charsets.UTF_8)
+                    for (line in msg.split("\r\n")) {
+                        if (line.trim().lowercase().startsWith("location:")) {
+                            val loc = line.substringAfter(':').trim()
+                            val host = runCatching { URI(loc).host }.getOrNull()
+                            if (host == null || PrivateIpGuard.isPrivateLocalIPv4(host)) {
+                                found += loc
+                            }
                         }
                     }
                 }
             }
+        } finally {
+            runCatching { if (lock.isHeld) lock.release() }
         }
-        runCatching { if (lock.isHeld) lock.release() }
         found
     } ?: emptyList()
 

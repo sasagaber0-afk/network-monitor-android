@@ -147,11 +147,11 @@ fun VodafoneScreen(
         }
 
         item {
-            var tgToken by remember(vf.companionConfig) { mutableStateOf(vf.companionConfig.telegramBotToken) }
-            var tgChat by remember(vf.companionConfig) { mutableStateOf(vf.companionConfig.telegramChatId) }
-            var cfUrl by remember(vf.companionConfig) { mutableStateOf(vf.companionConfig.cloudflareWorkerUrl) }
-            var cfSecret by remember(vf.companionConfig) { mutableStateOf(vf.companionConfig.cloudflareApiSecret) }
-            var syncBundle by remember(vf.companionConfig) { mutableStateOf(vf.companionConfig.cloudflareSyncBundleCredentials) }
+            var tgToken by remember(vf.accountKey) { mutableStateOf(vf.companionConfig.telegramBotToken) }
+            var tgChat by remember(vf.accountKey) { mutableStateOf(vf.companionConfig.telegramChatId) }
+            var cfUrl by remember(vf.accountKey) { mutableStateOf(vf.companionConfig.cloudflareWorkerUrl) }
+            var cfSecret by remember(vf.accountKey) { mutableStateOf(vf.companionConfig.cloudflareApiSecret) }
+            var syncBundle by remember(vf.accountKey) { mutableStateOf(vf.companionConfig.cloudflareSyncBundleCredentials) }
             Card {
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Telegram Bot & Cloudflare Worker Sync", fontWeight = FontWeight.Bold)

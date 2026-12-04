@@ -250,8 +250,12 @@ class VodafoneCompanionSyncClient @Inject constructor(
         val bundlePayload = if (includeSyncBundle && oauth != null && oauth.refreshToken.isNotBlank()) {
             val hints = meta.capturedRequests.mapNotNull { cap ->
                 val url = extractHttpsUrl(cap.curlCommand) ?: return@mapNotNull null
-                if (!url.lowercase(Locale.US).contains("vodafone.com.eg")) return@mapNotNull null
-                WorkerDxlEndpointHint(cap.endpointKey, url)
+                val parsed = url.toHttpUrlOrNull() ?: return@mapNotNull null
+                val host = parsed.host.lowercase(Locale.US).trimEnd('.')
+                if (!parsed.isHttps || (host != "vodafone.com.eg" && !host.endsWith(".vodafone.com.eg"))) {
+                    return@mapNotNull null
+                }
+                WorkerDxlEndpointHint(cap.endpointKey, parsed.toString())
             }
             WorkerSyncBundlePayload(
                 oauth = WorkerOAuthBundlePayload(oauth.tokenEndpoint, oauth.clientId, oauth.refreshToken, oauth.msisdn ?: meta.msisdn),

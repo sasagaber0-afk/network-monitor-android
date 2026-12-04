@@ -366,9 +366,10 @@ fun NetworkEntity.toIdentity(): NetworkIdentity = NetworkIdentity(
 
 object CsvExporter {
     fun escape(value: String): String {
-        val needsQuotes = value.any { it == ',' || it == '"' || it == '\n' || it == '\r' }
-        if (!needsQuotes) return value
-        return "\"" + value.replace("\"", "\"\"") + "\""
+        val neutralized = if (value.firstOrNull() in setOf('=', '+', '-', '@')) "'$value" else value
+        val needsQuotes = neutralized.any { it == ',' || it == '"' || it == '\n' || it == '\r' }
+        if (!needsQuotes) return neutralized
+        return "\"" + neutralized.replace("\"", "\"\"") + "\""
     }
 }
 

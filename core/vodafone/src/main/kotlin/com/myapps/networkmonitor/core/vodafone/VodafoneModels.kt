@@ -180,13 +180,7 @@ fun TelecomAccountMetadata.sanitized(): TelecomAccountMetadata {
     }
     val cleanReqs = capturedRequests.filter { cap ->
         val raw = cap.curlCommand.trim()
-        val urlCandidate = if (raw.lowercase(Locale.US).startsWith("curl ")) {
-            VodafoneShellAndCurl.tokenizeShell(raw).firstOrNull { it.startsWith("http") }
-                ?: runCatching { VodafoneShellAndCurl.parseCurlOrUrl(raw).url }.getOrNull()
-                ?: ""
-        } else {
-            raw
-        }
+        val urlCandidate = runCatching { VodafoneShellAndCurl.parseCurlOrUrl(raw).url }.getOrNull().orEmpty()
         VodafoneShellAndCurl.isValidVodafoneApiEndpoint(urlCandidate)
     }
     return copy(

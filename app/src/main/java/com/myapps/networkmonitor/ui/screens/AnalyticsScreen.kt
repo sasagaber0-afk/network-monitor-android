@@ -28,6 +28,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.myapps.networkmonitor.core.model.BandwidthHistoryRange
 import com.myapps.networkmonitor.core.model.SpeedFormatter
 import com.myapps.networkmonitor.service.DashboardUiState
 import com.myapps.networkmonitor.ui.theme.CrimsonAlert
@@ -39,14 +40,16 @@ import java.util.Locale
 @Composable
 fun AnalyticsScreen(
     state: DashboardUiState,
-    onSelectNetwork: (String) -> Unit,
+    onSelectNetwork: (String, Int) -> Unit,
     onSetMonthlyQuota: (networkId: String, quotaGb: Long?, billingDay: Int) -> Unit,
+    onDeleteNetwork: (String) -> Unit,
     onExportCsv: () -> Unit,
     onExportSqlite: () -> Unit,
 ) {
     var selectedNetId by remember(state.activeNetwork?.fingerprintId, state.knownNetworks) {
         mutableStateOf(state.activeNetwork?.fingerprintId ?: state.knownNetworks.firstOrNull()?.id)
     }
+    var selectedRange by remember { mutableStateOf(BandwidthHistoryRange.DAYS_30) }
     val selectedEntity = state.knownNetworks.firstOrNull { it.id == selectedNetId }
 
     LazyColumn(
@@ -65,7 +68,7 @@ fun AnalyticsScreen(
                                     selected = net.id == selectedNetId,
                                     onClick = {
                                         selectedNetId = net.id
-                                        onSelectNetwork(net.id)
+                                        onSelectNetwork(net.id, selectedRange.days ?: 1)
                                     },
                                     label = { Text(label) },
                                 )
@@ -94,9 +97,12 @@ fun AnalyticsScreen(
                                     modifier = Modifier.weight(1f),
                                 )
                             }
-                            Button(onClick = {
-                                onSetMonthlyQuota(net.id, quotaGb.toLongOrNull(), billingDay.toIntOrNull() ?: 1)
-                            }) { Text("Save Network Quota") }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = {
+                                    onSetMonthlyQuota(net.id, quotaGb.toLongOrNull(), billingDay.toIntOrNull() ?: 1)
+                                }) { Text("Save Network Quota") }
+                                OutlinedButton(onClick = { onDeleteNetwork(net.id) }) { Text("Delete Profile") }
+                            }
                         }
                     }
                 }
@@ -106,7 +112,19 @@ fun AnalyticsScreen(
         item {
             Card {
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Daily Data Usage (Last 30 Days)", style = MaterialTheme.typography.titleMedium)
+                    Text("Daily Data Usage (${selectedRange.label})", style = MaterialTheme.typography.titleMedium)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        BandwidthHistoryRange.entries.forEach { range ->
+                            FilterChip(
+                                selected = selectedRange == range,
+                                onClick = {
+                                    selectedRange = range
+                                    selectedNetId?.let { id -> onSelectNetwork(id, range.days ?: 1) }
+                                },
+                                label = { Text(range.label) },
+                            )
+                        }
+                    }
                     val points = state.dailyUsageSeries
                     if (points.isEmpty()) {
                         Text("No daily usage buckets recorded yet for this network.", style = MaterialTheme.typography.bodySmall)

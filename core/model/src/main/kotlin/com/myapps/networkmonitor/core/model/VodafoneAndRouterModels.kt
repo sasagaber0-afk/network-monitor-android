@@ -397,7 +397,7 @@ object VodafoneGuardEvaluator {
                     severity = QuotaAlertSeverity.CAUTION,
                     title = "🎁 هدية فودافون تنتهي اليوم: ${gift.title}",
                     body = "متبقي $valStr ${gift.unitLabel} — تنتهي $expiry.",
-                    telegramMessage = "🎁 <b>هدية فودافون قاربت على الانتهاء</b>\n• <b>${escapeHtml(gift.title)}</b>: $valStr ${escapeHtml(gift.unitLabel)}\n⏳ $expiry",
+                    telegramMessage = "🎁 <b>هدية فودافون قاربت على الانتهاء</b>\n• <b>${escapeHtml(gift.title)}</b>: $valStr ${escapeHtml(gift.unitLabel)}\n⏳ ${escapeHtml(expiry)}",
                 )
             }
             nextTracker = nextTracker.copy(alertedExpiringGiftKeys = seen.sorted())

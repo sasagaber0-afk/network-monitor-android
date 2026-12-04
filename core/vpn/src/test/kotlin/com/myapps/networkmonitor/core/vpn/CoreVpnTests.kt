@@ -107,7 +107,7 @@ class CoreVpnTests {
     }
 
     @Test
-    fun `LocalHttpProxyServer rejects blocked CONNECT targets with HTTP 403`() {
+    fun `LocalHttpProxyServer rejects blocked CONNECT targets with HTTP 403 and supports clean restart`() {
         val srv = LocalHttpProxyServer(policyProvider = { VodafoneGatewayMode.KILL_SWITCH to emptyList() })
         val port = srv.start(port = 0, listenOnLan = false)
         try {
@@ -117,8 +117,82 @@ class CoreVpnTests {
                 val firstLine = BufferedReader(InputStreamReader(sock.getInputStream())).readLine()
                 assertTrue(firstLine.contains("403 Forbidden"))
             }
+            // Loopback target must also be blocked in KILL_SWITCH
+            assertFalse(VodafoneGuardPolicyEngine.evaluateHostPolicy("127.0.0.1", VodafoneGatewayMode.KILL_SWITCH, emptyList()).allowed)
         } finally {
             srv.stop()
         }
+        // Verify restartability on the same instance after stop()
+        val port2 = srv.start(port = 0, listenOnLan = false)
+        try {
+            Socket("127.0.0.1", port2).use { sock ->
+                sock.getOutputStream().write("CONNECT blocked.org:443 HTTP/1.1\r\nHost: blocked.org:443\r\n\r\n".toByteArray())
+                sock.getOutputStream().flush()
+                val firstLine = BufferedReader(InputStreamReader(sock.getInputStream())).readLine()
+                assertTrue(firstLine.contains("403 Forbidden"))
+            }
+        } finally {
+            srv.stop()
+        }
+    }
+
+    @Test
+    fun `PacketInspector synthesizes valid RFC 1035 NXDOMAIN IPv4 UDP reply and walks IPv6 Hop-by-Hop extension header`() {
+        val dnsQuery = ByteArrayOutputStream().apply {
+            write(byteArrayOf(0xAB.toByte(), 0xCD.toByte(), 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00))
+            write(3); write("ads".toByteArray())
+            write(7); write("example".toByteArray())
+            write(3); write("com".toByteArray())
+            write(0)
+            write(byteArrayOf(0x00, 0x01, 0x00, 0x01))
+        }.toByteArray()
+
+        val nx = PacketInspector.buildDnsNxDomainResponse(dnsQuery, 0, dnsQuery.size)
+        assertNotNull(nx)
+        assertEquals(0xAB.toByte(), nx!![0])
+        assertEquals(0xCD.toByte(), nx[1])
+        assertEquals(0x81.toByte(), nx[2]) // QR=1, RD=1
+        assertEquals(0x83.toByte(), nx[3]) // RA=1, RCODE=3 (NXDOMAIN)
+
+        val pkt = PacketInspector.buildIpv4UdpPacket(
+            srcIp = byteArrayOf(10, 88, 0, 1),
+            dstIp = byteArrayOf(10, 88, 0, 2),
+            srcPort = 53,
+            dstPort = 54321,
+            udpPayload = nx,
+        )
+        val parsed = PacketInspector.parseIpPacket(pkt)
+        assertNotNull(parsed)
+        assertEquals(4, parsed!!.ipVersion)
+        assertEquals(53, parsed.srcPort)
+        assertEquals(54321, parsed.dstPort)
+        assertEquals("10.88.0.1", parsed.srcAddress.hostAddress)
+        assertEquals("10.88.0.2", parsed.dstAddress.hostAddress)
+        // Recomputing RFC 791 checksum across header including stored checksum must complement to 0
+        var sum = 0
+        for (i in 0 until 20 step 2) {
+            sum += ((pkt[i].toInt() and 0xFF) shl 8) or (pkt[i + 1].toInt() and 0xFF)
+        }
+        while ((sum ushr 16) != 0) sum = (sum and 0xFFFF) + (sum ushr 16)
+        assertEquals(0xFFFF, sum)
+
+        // IPv6 with 8-byte Hop-by-Hop extension header (NextHeader=0 -> UDP=17)
+        val extLen = 8
+        val udpPayload = ByteArray(4)
+        val v6Ext = ByteArray(40 + extLen + 8 + udpPayload.size).apply {
+            this[0] = 0x60
+            val pLen = extLen + 8 + udpPayload.size
+            this[4] = (pLen ushr 8).toByte(); this[5] = (pLen and 0xFF).toByte()
+            this[6] = 0 // Hop-by-Hop extension header
+            this[40] = 17 // Next Header inside extension = UDP
+            this[41] = 0 // Ext header length = (0+1)*8 = 8 bytes
+            this[48] = 0x10; this[49] = 0x00 // srcPort 4096
+            this[50] = 0x00; this[51] = 0x35 // dstPort 53
+        }
+        val parsedExt = PacketInspector.parseIpPacket(v6Ext)
+        assertNotNull(parsedExt)
+        assertEquals(6, parsedExt!!.ipVersion)
+        assertEquals(ParsedIpPacket.PROTO_UDP, parsedExt.protocol)
+        assertEquals(53, parsedExt.dstPort)
     }
 }

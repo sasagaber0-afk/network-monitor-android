@@ -97,5 +97,11 @@ class CoreMonitoringTests {
         val second = calc.sample(InterfaceCounters("wlan0", 3000L, 1500L, timestampNanos = 2_000_000_000L), 2000L)
         assertEquals(2000L, second.bytesInDelta)
         assertEquals(2000.0, second.bytesInPerSec, 0.1)
+
+        // Switching interface to cellular rmnet0 must reset baseline with zero bogus spike
+        val switched = calc.sample(InterfaceCounters("rmnet0", 900_000L, 400_000L, timestampNanos = 3_000_000_000L), 3000L)
+        assertTrue(switched.isInterfaceReset)
+        assertEquals(0L, switched.bytesInDelta)
+        assertEquals(0L, switched.bytesOutDelta)
     }
 }

@@ -57,7 +57,11 @@
         <service
             android:name=".core.vpn.NetworkMonitorVpnService"
             android:exported="false"
+            android:foregroundServiceType="specialUse"
             android:permission="android.permission.BIND_VPN_SERVICE">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Local DNS Guard and Fail-Closed Kill-Switch VPN" />
             <intent-filter>
                 <action android:name="android.net.VpnService" />
             </intent-filter>

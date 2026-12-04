@@ -32,6 +32,12 @@ import javax.inject.Singleton
 class VodafoneQuotaSyncEngine @Inject constructor(
     @DirectIspHttpClient private val httpClient: OkHttpClient,
 ) {
+    internal var allowLoopbackForTests: Boolean = false
+
+    private fun isTrustedVodafoneDestination(url: okhttp3.HttpUrl): Boolean {
+        if (url.isHttps && VodafoneShellAndCurl.isOfficialVodafoneHost(url.host)) return true
+        return allowLoopbackForTests && url.host in setOf("127.0.0.1", "localhost")
+    }
     suspend fun syncQuota(
         curlOrUrl: String,
         jsonPath: String? = null,
@@ -68,8 +74,10 @@ class VodafoneQuotaSyncEngine @Inject constructor(
             .add("client_id", session.clientId.ifEmpty { "website" })
             .add("refresh_token", session.refreshToken)
             .build()
+        val tokenUrl = session.tokenEndpoint.toHttpUrlOrNull() ?: return@withContext null
+        if (!isTrustedVodafoneDestination(tokenUrl)) return@withContext null
         val reqBuilder = Request.Builder()
-            .url(session.tokenEndpoint)
+            .url(tokenUrl)
             .post(form)
             .header("Accept", "application/json")
             .header("User-Agent", VodafoneShellAndCurl.DEFAULT_BROWSER_UA)
@@ -112,19 +120,19 @@ class VodafoneQuotaSyncEngine @Inject constructor(
             .method(parsed.method, parsed.body?.toRequestBody(mediaType))
         for ((k, v) in parsed.headers) reqBuilder.header(k, v)
 
-        val isVf = finalUrl.host.lowercase(Locale.US).contains("vodafone")
-        if (session != null) {
+        val isTrustedVf = isTrustedVodafoneDestination(finalUrl)
+        if (session != null && isTrustedVf) {
             if (session.accessToken.isNotEmpty()) {
                 reqBuilder.header("Authorization", "Bearer ${session.accessToken}")
             }
             if (parsed.headers.keys.none { it.equals("cookie", true) } && session.cookiesHeader.isNotEmpty()) {
                 reqBuilder.header("Cookie", session.cookiesHeader)
             }
-            if (isVf && parsed.headers.keys.none { it.equals("msisdn", true) }) {
+            if (parsed.headers.keys.none { it.equals("msisdn", true) }) {
                 VodafoneShellAndCurl.normalizeValidMsisdn(session.msisdn)?.let { reqBuilder.header("msisdn", it) }
             }
         }
-        if (isVf) {
+        if (isTrustedVf) {
             reqBuilder.header("User-Agent", VodafoneShellAndCurl.DEFAULT_BROWSER_UA)
             if (parsed.headers.keys.none { it.equals("accept", true) }) {
                 reqBuilder.header("Accept", "application/json, text/plain, */*")

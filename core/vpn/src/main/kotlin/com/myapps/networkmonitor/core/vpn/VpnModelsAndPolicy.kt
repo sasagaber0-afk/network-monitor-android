@@ -77,7 +77,6 @@ object VodafoneGuardPolicyEngine {
         "api.telegram.org",
         "telegram.org",
         "cloudflare-dns.com",
-        "localhost",
     )
 
     val defaultDataSaverBlockedSuffixes: List<String> = listOf(
@@ -111,9 +110,13 @@ object VodafoneGuardPolicyEngine {
         return h == s || h.endsWith(".$s")
     }
 
+    fun isLoopbackHost(rawHost: String): Boolean {
+        val h = cleanHost(rawHost)
+        return h in setOf("127.0.0.1", "::1", "localhost")
+    }
+
     fun isWhitelistedHost(rawHost: String): Boolean {
         val h = cleanHost(rawHost)
-        if (h in setOf("127.0.0.1", "::1", "localhost")) return true
         return essentialWhitelistSuffixes.any { hostMatches(h, it) }
     }
 
@@ -121,8 +124,16 @@ object VodafoneGuardPolicyEngine {
         rawHost: String,
         mode: VodafoneGatewayMode,
         customBlockedDomains: List<String>,
+        allowLoopback: Boolean = false,
     ): PolicyDecision {
         val h = cleanHost(rawHost)
+        if (isLoopbackHost(h)) {
+            return if (allowLoopback && mode != VodafoneGatewayMode.KILL_SWITCH) {
+                PolicyDecision(true, "loopback_allowed")
+            } else {
+                PolicyDecision(false, "loopback_blocked")
+            }
+        }
         if (isWhitelistedHost(h)) return PolicyDecision(true, "whitelist")
         if (mode == VodafoneGatewayMode.KILL_SWITCH) return PolicyDecision(false, "killswitch")
         if (customBlockedDomains.any { hostMatches(h, it) }) return PolicyDecision(false, "custom_block")

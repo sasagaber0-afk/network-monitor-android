@@ -3,6 +3,7 @@ package com.myapps.networkmonitor.core.model
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -154,5 +155,59 @@ class CoreModelTests {
         val bands = RouterLTEBandInfo.b535SupportedBands.filter { it.id in setOf("B1", "B3", "B38") }
         assertEquals("2000000005", RouterLTEBandInfo.combineBitmaskHex(bands))
         assertEquals(CleanBrowsingPreset.CLEANBROWSING_FAMILY, CleanBrowsingPreset.detect("185.228.168.168"))
+    }
+
+    @Test
+    fun `BurnForecastCalculator, RouterDevicePolicy schedule, and Vodafone GIFT_EXPIRING HTML escaping work accurately`() {
+        val now = 1_700_000_000L
+        val forecast = BurnForecastCalculator.calculate(
+            effectiveCycleUsedBytes = 60_000_000_000L,
+            monthlyQuotaBytes = 100_000_000_000L,
+            cycleStartEpochSec = now - 10L * 86_400L,
+            nextResetEpochSec = now + 20L * 86_400L,
+            nowEpochSec = now,
+        )
+        assertTrue(forecast.willExceedBeforeReset)
+        assertEquals(6_000_000_000.0, forecast.dailyBurnBytesPerDay, 1000.0)
+
+        val overnightPolicy = RouterDevicePolicyRecord(
+            id = "p1",
+            networkId = "net1",
+            macAddress = "AA:BB:CC:DD:EE:FF",
+            scheduleEnabled = true,
+            scheduleMode = RouterScheduleMode.BLOCK_DURING_WINDOW,
+            scheduleDaysMask = 127,
+            scheduleStartMin = 22 * 60, // 22:00
+            scheduleEndMin = 6 * 60, // 06:00
+        )
+        val at2300Utc = java.time.ZonedDateTime.of(2026, 6, 10, 23, 0, 0, 0, java.time.ZoneOffset.UTC).toEpochSecond()
+        val at1200Utc = java.time.ZonedDateTime.of(2026, 6, 10, 12, 0, 0, 0, java.time.ZoneOffset.UTC).toEpochSecond()
+        assertTrue(overnightPolicy.shouldBlockBySchedule(at2300Utc, java.time.ZoneOffset.UTC))
+        assertFalse(overnightPolicy.shouldBlockBySchedule(at1200Utc, java.time.ZoneOffset.UTC))
+
+        val meta = TelecomAccountMetadata(
+            gifts = listOf(
+                TelecomMetricBucket(
+                    id = "g1",
+                    title = "<b>Bonus</b>",
+                    category = TelecomBucketCategory.GIFT,
+                    remainingValue = 200.0,
+                    unitLabel = "MB",
+                    expiryText = "Today <script>alert(1)</script>",
+                )
+            ),
+        )
+        val eval = VodafoneGuardEvaluator.evaluate(
+            metadata = meta,
+            config = VodafoneGuardConfig(giftExpiryAlertsEnabled = true),
+            tracker = VodafoneAlertTrackerState(),
+            configuredIntervalMinutes = 15,
+            nowEpochSec = now,
+            zoneId = java.time.ZoneOffset.UTC,
+        )
+        val giftAlert = eval.alerts.firstOrNull { it.kind == VodafoneGuardAlertKind.GIFT_EXPIRING }
+        assertNotNull(giftAlert)
+        assertFalse(giftAlert!!.telegramMessage.contains("<script>"))
+        assertTrue(giftAlert.telegramMessage.contains("&lt;script&gt;"))
     }
 }

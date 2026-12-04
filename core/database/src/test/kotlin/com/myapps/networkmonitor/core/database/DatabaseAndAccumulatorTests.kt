@@ -163,4 +163,33 @@ class DatabaseAndAccumulatorTests {
         assertTrue(File(tempDir, "UsageStore.sqlite.corrupt.999").exists())
         tempDir.deleteRecursively()
     }
+
+    @Test
+    fun `UsageAccumulator serializes concurrent flushes without double-counting and CsvExporter neutralizes formulas`() = runTest {
+        assertEquals("'=SUM(A1)", CsvExporter.escape("=SUM(A1)"))
+        assertEquals("\"'=cmd,x\"", CsvExporter.escape("=cmd,x"))
+
+        val flushedTotals = mutableListOf<Long>()
+        val acc = UsageAccumulator(
+            flushIntervalMs = 60_000L,
+            volumeThresholdBytes = 10_000_000L,
+            onEnsureNetwork = { repo.ensureNetwork(it) },
+            onFlushBuckets = { buckets ->
+                kotlinx.coroutines.delay(50)
+                flushedTotals += buckets.sumOf { it.bytesIn + it.bytesOut }
+            },
+            onLoadLifetimeBytes = { 0L to 0L },
+        )
+        val net = NetworkIdentity("net_conc", interfaceName = "wlan0", transportType = NetworkTransportType.WIFI, isHotspot = false, confidence = HotspotConfidence.UNMETERED, score = 0)
+        acc.setActiveNetwork(net)
+        acc.record(TrafficTick("wlan0", 5000L, 1000L, 5000.0, 1000.0, false, 1_700_000_000_000L))
+
+        val j1 = kotlinx.coroutines.async { acc.flush(FlushTrigger.TIMER) }
+        val j2 = kotlinx.coroutines.async { acc.flush(FlushTrigger.MANUAL) }
+        j1.await()
+        j2.await()
+
+        assertEquals(6000L, flushedTotals.sum())
+        assertEquals(0L to 0L, acc.uncommittedTotalFor("net_conc"))
+    }
 }

@@ -35,11 +35,20 @@ class GitHubReleaseUpdater @Inject constructor(
 
     private val json = Json { ignoreUnknownKeys = true }
     private val prefs by lazy { context.getSharedPreferences("nm_updater_cache", Context.MODE_PRIVATE) }
+    internal var signatureVerifierOverrideForTests: ((File) -> Unit)? = null
+
+    private fun isAllowedUpdateUrl(url: String): Boolean {
+        val parsed = runCatching { java.net.URI(url) }.getOrNull() ?: return false
+        val scheme = parsed.scheme?.lowercase(Locale.US) ?: return false
+        if (scheme == "https") return true
+        val host = parsed.host?.lowercase(Locale.US) ?: return false
+        return config.manifestUrlOverride != null && scheme == "http" && host in setOf("127.0.0.1", "localhost")
+    }
 
     override suspend fun checkForUpdate(forceRefresh: Boolean): UpdateCheckResult = withContext(Dispatchers.IO) {
         val manifestUrl = config.resolvedManifestUrl
-        if (!manifestUrl.startsWith("https://") && !manifestUrl.startsWith("http://")) {
-            return@withContext UpdateCheckResult.Failed("Invalid manifest URL")
+        if (!isAllowedUpdateUrl(manifestUrl)) {
+            return@withContext UpdateCheckResult.Failed("Update manifest URL must use HTTPS.")
         }
         val reqBuilder = Request.Builder().url(manifestUrl).get()
         val cachedEtag = if (!forceRefresh) prefs.getString(KEY_ETAG, null) else null
@@ -92,10 +101,21 @@ class GitHubReleaseUpdater @Inject constructor(
         if (!isValidSigningCertPin(manifest.signingCertSha256)) {
             return@withContext Result.failure(SecurityException("Untrusted release certificate fingerprint"))
         }
+        if (!isAllowedUpdateUrl(manifest.downloadUrl)) {
+            return@withContext Result.failure(SecurityException("APK download URL must use HTTPS"))
+        }
         destDir.mkdirs()
-        val targetName = manifest.apkFileName.ifBlank { "NetworkMonitor-v${manifest.versionName}.apk" }
-        val tempFile = File(destDir, "$targetName.part")
-        val finalFile = File(destDir, targetName)
+        val rawName = manifest.apkFileName.ifBlank { "NetworkMonitor-v${manifest.versionName}.apk" }
+        val safeName = File(rawName).name
+        if (safeName.isBlank() || safeName != rawName || safeName.contains("..") || safeName.contains('/') || safeName.contains('\\')) {
+            return@withContext Result.failure(SecurityException("Invalid APK filename: $rawName"))
+        }
+        val canonicalDest = destDir.canonicalFile
+        val tempFile = File(canonicalDest, "$safeName.part")
+        val finalFile = File(canonicalDest, safeName)
+        if (finalFile.canonicalFile.parentFile != canonicalDest || tempFile.canonicalFile.parentFile != canonicalDest) {
+            return@withContext Result.failure(SecurityException("Resolved APK path escapes update directory"))
+        }
         tempFile.delete()
         finalFile.delete()
 
@@ -126,13 +146,16 @@ class GitHubReleaseUpdater @Inject constructor(
                     tempFile.delete()
                     error("APK SHA-256 mismatch (expected $expectedSha, got $actualSha)")
                 }
-                verifyApkSigningCertificate(tempFile)
+                val verifier = signatureVerifierOverrideForTests ?: ::verifyApkSigningCertificate
+                verifier(tempFile)
                 if (!tempFile.renameTo(finalFile)) {
                     tempFile.copyTo(finalFile, overwrite = true)
                     tempFile.delete()
                 }
                 finalFile
             }
+        }.onFailure {
+            tempFile.delete()
         }
     }
 
@@ -145,20 +168,24 @@ class GitHubReleaseUpdater @Inject constructor(
             PackageManager.GET_SIGNATURES
         }
         val pkgInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
-            ?: return // Non-Android JVM test archive without Robolectric asset parser
+            ?: throw SecurityException("Unable to inspect downloaded APK archive signature.")
         val sigs = if (Build.VERSION.SDK_INT >= 28) {
             pkgInfo.signingInfo?.apkContentsSigners
         } else {
             pkgInfo.signatures
         }
-        if (sigs == null || sigs.isEmpty()) error("Downloaded APK has no signature.")
+        if (sigs == null || sigs.size != 1) {
+            throw SecurityException("Downloaded APK must carry exactly one valid signing certificate.")
+        }
         val expected = config.expectedSigningCertSha256.trim().lowercase(Locale.US)
-        val matched = sigs.any { sig ->
+        val matched = sigs.all { sig ->
             val sha = MessageDigest.getInstance("SHA-256").digest(sig.toByteArray())
                 .joinToString("") { "%02x".format(Locale.US, it) }
             sha == expected
         }
-        if (!matched) error("Downloaded APK signing key does not match pinned developer certificate.")
+        if (!matched) {
+            throw SecurityException("Downloaded APK signing key does not match pinned developer certificate.")
+        }
     }
 
     override fun canInstallPackages(): Boolean =

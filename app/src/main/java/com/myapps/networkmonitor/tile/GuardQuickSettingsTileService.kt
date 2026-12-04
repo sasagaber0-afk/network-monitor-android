@@ -12,6 +12,7 @@ import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 @EntryPoint
@@ -30,25 +31,34 @@ class GuardQuickSettingsTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
-        refreshTileVisuals()
+        scope.launch {
+            entryPoint.runtimeHub().ensureLoaded()
+            refreshTileVisuals()
+        }
     }
 
     override fun onClick() {
         super.onClick()
         val hub = entryPoint.runtimeHub()
         val vpn = entryPoint.vpnGuardController()
-        val currentMode = hub.uiState.value.vodafoneState.gatewayConfig.mode
-        val nextMode = when (currentMode) {
-            VodafoneGatewayMode.BYPASS -> VodafoneGatewayMode.MONITOR
-            VodafoneGatewayMode.MONITOR -> VodafoneGatewayMode.DATA_SAVER
-            VodafoneGatewayMode.DATA_SAVER -> VodafoneGatewayMode.KILL_SWITCH
-            VodafoneGatewayMode.KILL_SWITCH -> VodafoneGatewayMode.MONITOR
-        }
         scope.launch {
+            hub.ensureLoaded()
+            val currentMode = hub.uiState.value.vodafoneState.gatewayConfig.mode
+            val nextMode = when (currentMode) {
+                VodafoneGatewayMode.BYPASS -> VodafoneGatewayMode.MONITOR
+                VodafoneGatewayMode.MONITOR -> VodafoneGatewayMode.DATA_SAVER
+                VodafoneGatewayMode.DATA_SAVER -> VodafoneGatewayMode.KILL_SWITCH
+                VodafoneGatewayMode.KILL_SWITCH -> VodafoneGatewayMode.MONITOR
+            }
             hub.setGatewayModeAndNotify(nextMode)
             vpn.setGuardMode(nextMode, hub.uiState.value.vodafoneState.gatewayConfig.customBlockedDomains)
             refreshTileVisuals()
         }
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
     }
 
     private fun refreshTileVisuals() {

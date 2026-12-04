@@ -24,10 +24,15 @@ object VodafoneShellAndCurl {
         }
     }
 
+    fun isOfficialVodafoneHost(host: String): Boolean {
+        val h = host.trim().lowercase(Locale.US).trimEnd('.')
+        return h == "vodafone.com.eg" || h.endsWith(".vodafone.com.eg")
+    }
+
     fun isValidVodafoneApiEndpoint(urlString: String): Boolean {
         val url = urlString.trim().toHttpUrlOrNull() ?: return false
-        val host = url.host.lowercase(Locale.US)
-        if (!host.contains("vodafone")) return false
+        if (!url.isHttps) return false
+        if (!isOfficialVodafoneHost(url.host)) return false
         val path = url.encodedPath.lowercase(Locale.US)
         if (!path.contains("/services/dxl/")) return false
         val rejected = listOf("/i18n/", "/assets/", "/webcontentapiv2/", "web_chat", "eligibleproductoffering")

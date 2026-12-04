@@ -44,6 +44,9 @@ class VodafoneQuotaSyncEngineTest {
 
         assertTrue(VodafoneShellAndCurl.isValidVodafoneApiEndpoint("https://web.vodafone.com.eg/services/dxl/usageManagement/v2/usageConsumptionReport?msisdn=01012345678"))
         assertFalse(VodafoneShellAndCurl.isValidVodafoneApiEndpoint("https://web.vodafone.com.eg/assets/i18n/ar.json"))
+        assertFalse(VodafoneShellAndCurl.isValidVodafoneApiEndpoint("http://web.vodafone.com.eg/services/dxl/usage"))
+        assertFalse(VodafoneShellAndCurl.isValidVodafoneApiEndpoint("https://evilvodafone.com/services/dxl/usage"))
+        assertFalse(VodafoneShellAndCurl.isValidVodafoneApiEndpoint("https://vodafone.com.eg.evil.org/services/dxl/usage"))
     }
 
     @Test
@@ -176,7 +179,17 @@ class VodafoneQuotaSyncEngineTest {
         }
         server.start()
         try {
-            val engine = VodafoneQuotaSyncEngine(DirectHttpClientFactory().buildDirectInternetClient())
+            val engine = VodafoneQuotaSyncEngine(DirectHttpClientFactory().buildDirectInternetClient()).apply {
+                allowLoopbackForTests = true
+            }
+            // Spoofed domain must NEVER receive OAuth Bearer token or Cookies
+            val spoofReq = engine.buildVodafoneRequest(
+                "curl 'https://evilvodafone.com/services/dxl/usage'",
+                VodafoneOAuthSession(accessToken = "secret-bearer", cookiesHeader = "sid=1", msisdn = "01012345678"),
+            )
+            assertNull(spoofReq.header("Authorization"))
+            assertNull(spoofReq.header("Cookie"))
+            assertNull(spoofReq.header("msisdn"))
             val state = VodafoneAccountState(
                 oauthSession = VodafoneOAuthSession(
                     tokenEndpoint = server.url("/token").toString(),

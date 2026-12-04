@@ -33,6 +33,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.Instant
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -100,6 +102,9 @@ class MonitorRuntimeHub @Inject constructor(
 ) {
     private val _uiState = MutableStateFlow(DashboardUiState())
     val uiState: StateFlow<DashboardUiState> = _uiState.asStateFlow()
+    private val stateMutex = Mutex()
+    @Volatile
+    private var isHydrated: Boolean = false
 
     @Volatile
     var isUiForeground: Boolean = false
@@ -112,34 +117,44 @@ class MonitorRuntimeHub @Inject constructor(
         _uiState.update(transform)
     }
 
-    suspend fun loadInitialPersistedState() {
+    suspend fun ensureLoaded() {
+        if (isHydrated) return
+        loadInitialPersistedState()
+    }
+
+    suspend fun loadInitialPersistedState() = stateMutex.withLock {
         val vf = repository.loadVodafoneState()
         val withSecrets = vf?.let { hydrateCompanionSecrets(it) } ?: VodafoneAccountState()
         val rules = repository.getAppRules()
         val networks = repository.db.networkDao().getAll()
+        val activeGw = _uiState.value.activeNetwork?.gatewayIp ?: networks.firstOrNull { !it.gatewayIp.isNullOrBlank() }?.gatewayIp
         _uiState.update {
             it.copy(
                 vodafoneState = withSecrets,
                 vodafoneEffectiveDataBytes = withSecrets.metadata.remainingDataBytes,
                 appRules = rules,
                 knownNetworks = networks,
-                routerHasSavedPassword = networks.firstOrNull()?.gatewayIp?.let { gw ->
+                routerHasSavedPassword = activeGw?.let { gw ->
                     !secretVault.getSecret(TinkSecretVault.routerPasswordKey(gw)).isNullOrEmpty()
                 } ?: false,
             )
         }
+        isHydrated = true
     }
 
-    suspend fun persistVodafoneState(state: VodafoneAccountState) {
-        val bot = state.companionConfig.telegramBotToken
-        val cf = state.companionConfig.cloudflareApiSecret
-        if (bot.isNotBlank()) secretVault.putSecret(TinkSecretVault.telegramBotTokenKey(state.accountKey), bot)
-        if (cf.isNotBlank()) secretVault.putSecret(TinkSecretVault.cloudflareSecretKey(state.accountKey), cf)
+    suspend fun persistVodafoneState(state: VodafoneAccountState) = stateMutex.withLock {
+        val bot = state.companionConfig.telegramBotToken.trim()
+        val cf = state.companionConfig.cloudflareApiSecret.trim()
+        val botKey = TinkSecretVault.telegramBotTokenKey(state.accountKey)
+        val cfKey = TinkSecretVault.cloudflareSecretKey(state.accountKey)
+        if (bot.isNotEmpty()) secretVault.putSecret(botKey, bot) else secretVault.deleteSecret(botKey)
+        if (cf.isNotEmpty()) secretVault.putSecret(cfKey, cf) else secretVault.deleteSecret(cfKey)
         repository.saveVodafoneState(state)
+        isHydrated = true
         _uiState.update { it.copy(vodafoneState = state) }
     }
 
-    private suspend fun hydrateCompanionSecrets(base: VodafoneAccountState): VodafoneAccountState {
+    private fun hydrateCompanionSecrets(base: VodafoneAccountState): VodafoneAccountState {
         val bot = base.companionConfig.telegramBotToken.ifBlank {
             secretVault.getSecret(TinkSecretVault.telegramBotTokenKey(base.accountKey)).orEmpty()
         }
@@ -154,9 +169,14 @@ class MonitorRuntimeHub @Inject constructor(
         )
     }
 
-    suspend fun setGatewayModeAndNotify(mode: VodafoneGatewayMode) {
+    suspend fun setGatewayModeAndNotify(
+        mode: VodafoneGatewayMode,
+        customBlockedDomains: List<String>? = null,
+    ) {
+        ensureLoaded()
         val next = _uiState.value.vodafoneState.let {
-            it.copy(gatewayConfig = it.gatewayConfig.copy(mode = mode))
+            val domains = customBlockedDomains ?: it.gatewayConfig.customBlockedDomains
+            it.copy(gatewayConfig = it.gatewayConfig.copy(mode = mode, customBlockedDomains = domains))
         }
         persistVodafoneState(next)
         if (next.companionConfig.isCloudflareConfigured) {
@@ -165,6 +185,7 @@ class MonitorRuntimeHub @Inject constructor(
                     workerUrl = next.companionConfig.cloudflareWorkerUrl,
                     apiSecret = next.companionConfig.cloudflareApiSecret,
                     mode = mode.workerModeValue,
+                    customBlockedDomains = next.gatewayConfig.customBlockedDomains,
                 )
             }
         }

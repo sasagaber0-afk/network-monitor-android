@@ -87,6 +87,31 @@ class AppIntegrationTests {
             assertEquals("bot-secret-xyz", loaded.companionConfig.telegramBotToken)
             assertEquals("cf-secret-999", loaded.companionConfig.cloudflareApiSecret)
             assertEquals(DashboardUiState().liveApps, emptyList<Any>())
+
+            // Cold-start QS Tile tap on a fresh MonitorRuntimeHub MUST NOT wipe persisted OAuth or Companion secrets!
+            val coldHub = MonitorRuntimeHub(repo, vault, companion)
+            coldHub.setGatewayModeAndNotify(com.myapps.networkmonitor.core.model.VodafoneGatewayMode.KILL_SWITCH)
+            val afterColdToggle = repo.loadVodafoneState("vodafone_egypt")
+            assertNotNull(afterColdToggle)
+            assertEquals(
+                com.myapps.networkmonitor.core.model.VodafoneGatewayMode.KILL_SWITCH,
+                afterColdToggle!!.gatewayConfig.mode,
+            )
+            assertEquals("jwt-refresh-456", afterColdToggle.oauthSession?.refreshToken)
+            assertEquals("bot-secret-xyz", afterColdToggle.companionConfig.telegramBotToken)
+            assertEquals("cf-secret-999", afterColdToggle.companionConfig.cloudflareApiSecret)
+
+            // Clearing Telegram/Cloudflare secrets must delete them from Vault so they do not resurrect
+            coldHub.persistVodafoneState(
+                afterColdToggle.copy(
+                    companionConfig = afterColdToggle.companionConfig.copy(
+                        telegramBotToken = "",
+                        cloudflareApiSecret = "",
+                    ),
+                )
+            )
+            assertEquals(null, vault.getSecret(TinkSecretVault.telegramBotTokenKey("vodafone_egypt")))
+            assertEquals(null, vault.getSecret(TinkSecretVault.cloudflareSecretKey("vodafone_egypt")))
         } finally {
             db.close()
         }

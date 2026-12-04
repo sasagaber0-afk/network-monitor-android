@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
@@ -20,6 +21,7 @@ import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -27,6 +29,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -63,8 +67,24 @@ fun RouterScreen(
     onRebootRouter: () -> Unit,
 ) {
     var selectedSubTab by remember { mutableIntStateOf(0) }
+    var showRebootConfirm by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
     val subTabs = listOf("Status", "Devices", "Web & DNS", "4G Bands", "SMS/USSD", "Schedules & Admin")
     val r = state.routerSnapshot
+
+    if (showRebootConfirm) {
+        AlertDialog(
+            onDismissRequest = { showRebootConfirm = false },
+            title = { Text("Reboot Router?") },
+            text = { Text("This will temporarily disconnect all devices connected to ${r?.modelName ?: "the router"}.") },
+            confirmButton = {
+                TextButton(onClick = { showRebootConfirm = false; onRebootRouter() }) { Text("Reboot") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRebootConfirm = false }) { Text("Cancel") }
+            },
+        )
+    }
 
     Column(Modifier.fillMaxSize()) {
         ScrollableTabRow(selectedTabIndex = selectedSubTab) {
@@ -142,8 +162,8 @@ fun RouterScreen(
                 }
                 2 -> {
                     item {
-                        var customP by remember { mutableStateOf(r?.primaryDns.orEmpty()) }
-                        var customS by remember { mutableStateOf(r?.secondaryDns.orEmpty()) }
+                        var customP by remember(r?.gatewayIp, r?.primaryDns) { mutableStateOf(r?.primaryDns.orEmpty()) }
+                        var customS by remember(r?.gatewayIp, r?.secondaryDns) { mutableStateOf(r?.secondaryDns.orEmpty()) }
                         Card {
                             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text("CleanBrowsing & Family DNS (F-109)", fontWeight = FontWeight.Bold)
@@ -264,16 +284,21 @@ fun RouterScreen(
                             Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text("${sms.phone} • ${sms.date}" + if (sms.extractedOtp != null) " • OTP: ${sms.extractedOtp}" else "", fontWeight = FontWeight.Bold)
                                 Text(sms.content)
-                                OutlinedButton(onClick = { onDeleteSms(sms.index) }) { Text("Delete SMS") }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    sms.extractedOtp?.let { otp ->
+                                        Button(onClick = { clipboard.setText(AnnotatedString(otp)) }) { Text("Copy OTP: $otp") }
+                                    }
+                                    OutlinedButton(onClick = { onDeleteSms(sms.index) }) { Text("Delete SMS") }
+                                }
                             }
                         }
                     }
                 }
                 5 -> {
                     item {
-                        var quotaGb by remember { mutableStateOf(((r?.routerMonthLimitBytes ?: 140_000_000_000L) / 1_000_000_000L).toString()) }
-                        var startDay by remember { mutableStateOf((r?.routerStartDay ?: 1).toString()) }
-                        var autoCutoff by remember { mutableStateOf(r?.routerAutoCutoffData ?: false) }
+                        var quotaGb by remember(r?.gatewayIp, r?.routerMonthLimitBytes) { mutableStateOf(((r?.routerMonthLimitBytes ?: 140_000_000_000L) / 1_000_000_000L).toString()) }
+                        var startDay by remember(r?.gatewayIp, r?.routerStartDay) { mutableStateOf((r?.routerStartDay ?: 1).toString()) }
+                        var autoCutoff by remember(r?.gatewayIp, r?.routerAutoCutoffData) { mutableStateOf(r?.routerAutoCutoffData ?: false) }
                         var ruleMac by remember { mutableStateOf("") }
                         var ruleStart by remember { mutableStateOf("22:00") }
                         var ruleEnd by remember { mutableStateOf("06:00") }
@@ -305,7 +330,7 @@ fun RouterScreen(
                                         OutlinedButton(onClick = { onDeleteTimeRule(rule) }) { Text("Delete") }
                                     }
                                 }
-                                OutlinedButton(onClick = onRebootRouter) { Text("Reboot Router Hardware") }
+                                OutlinedButton(onClick = { showRebootConfirm = true }) { Text("Reboot Router Hardware") }
                             }
                         }
                     }

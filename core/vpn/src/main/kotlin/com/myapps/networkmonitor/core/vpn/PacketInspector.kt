@@ -168,4 +168,92 @@ object PacketInspector {
         }
         return null
     }
+
+    /**
+     * Synthesize a minimal RFC 1035 DNS NXDOMAIN response for a blocked query payload.
+     */
+    fun buildDnsNxDomainResponse(packet: ByteArray, offset: Int, length: Int): ByteArray? {
+        if (length < 12 || offset + length > packet.size) return null
+        val qdCount = ((packet[offset + 4].toInt() and 0xFF) shl 8) or (packet[offset + 5].toInt() and 0xFF)
+        if (qdCount < 1) return null
+        var qEnd = offset + 12
+        val end = offset + length
+        var labels = 0
+        while (qEnd < end && labels < 64) {
+            val l = packet[qEnd].toInt() and 0xFF
+            qEnd += 1
+            if (l == 0) break
+            if ((l and 0xC0) != 0 || qEnd + l > end) return null
+            qEnd += l
+            labels++
+        }
+        if (qEnd + 4 > end) return null
+        val questionBytes = packet.copyOfRange(offset + 12, qEnd + 4)
+        val out = ByteArray(12 + questionBytes.size)
+        out[0] = packet[offset]
+        out[1] = packet[offset + 1]
+        val rdBit = packet[offset + 2].toInt() and 0x01
+        out[2] = (0x80 or rdBit).toByte() // QR=1, preserve RD
+        out[3] = 0x83.toByte() // RA=1, RCODE=3 (NXDOMAIN)
+        out[4] = 0
+        out[5] = 1 // QDCOUNT = 1
+        System.arraycopy(questionBytes, 0, out, 12, questionBytes.size)
+        return out
+    }
+
+    /**
+     * Wrap a UDP payload in a valid IPv4 + UDP packet with computed RFC 791 IPv4 header checksum.
+     */
+    fun buildIpv4UdpPacket(
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        srcPort: Int,
+        dstPort: Int,
+        udpPayload: ByteArray,
+    ): ByteArray {
+        require(srcIp.size == 4 && dstIp.size == 4) { "IPv4 addresses must be 4 bytes" }
+        val udpLen = 8 + udpPayload.size
+        val totalLen = 20 + udpLen
+        val out = ByteArray(totalLen)
+        out[0] = 0x45 // IPv4, IHL=5 (20 bytes)
+        out[2] = ((totalLen ushr 8) and 0xFF).toByte()
+        out[3] = (totalLen and 0xFF).toByte()
+        out[6] = 0x40 // DF
+        out[8] = 64 // TTL
+        out[9] = ParsedIpPacket.PROTO_UDP.toByte()
+        System.arraycopy(srcIp, 0, out, 12, 4)
+        System.arraycopy(dstIp, 0, out, 16, 4)
+
+        val checksum = computeIpv4HeaderChecksum(out, 20)
+        out[10] = ((checksum ushr 8) and 0xFF).toByte()
+        out[11] = (checksum and 0xFF).toByte()
+
+        out[20] = ((srcPort ushr 8) and 0xFF).toByte()
+        out[21] = (srcPort and 0xFF).toByte()
+        out[22] = ((dstPort ushr 8) and 0xFF).toByte()
+        out[23] = (dstPort and 0xFF).toByte()
+        out[24] = ((udpLen ushr 8) and 0xFF).toByte()
+        out[25] = (udpLen and 0xFF).toByte()
+        // UDP checksum 0 is valid in IPv4 (RFC 768)
+        System.arraycopy(udpPayload, 0, out, 28, udpPayload.size)
+        return out
+    }
+
+    fun computeIpv4HeaderChecksum(header: ByteArray, ihl: Int): Int {
+        var sum = 0
+        var i = 0
+        while (i + 1 < ihl) {
+            if (i == 10) {
+                i += 2
+                continue
+            }
+            val word = ((header[i].toInt() and 0xFF) shl 8) or (header[i + 1].toInt() and 0xFF)
+            sum += word
+            i += 2
+        }
+        while ((sum ushr 16) != 0) {
+            sum = (sum and 0xFFFF) + (sum ushr 16)
+        }
+        return sum.inv() and 0xFFFF
+    }
 }

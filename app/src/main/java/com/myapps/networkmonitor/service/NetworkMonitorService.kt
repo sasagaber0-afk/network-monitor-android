@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -21,12 +22,18 @@ import com.myapps.networkmonitor.NetworkMonitorApplication
 import com.myapps.networkmonitor.R
 import com.myapps.networkmonitor.core.companion.VodafoneCompanionSyncClient
 import com.myapps.networkmonitor.core.companion.VodafoneTelegramCommand
+import com.myapps.networkmonitor.core.database.FlushTrigger
 import com.myapps.networkmonitor.core.database.NetworkDatabaseRepository
 import com.myapps.networkmonitor.core.database.PreferencesStore
 import com.myapps.networkmonitor.core.database.UsageAccumulator
+import com.myapps.networkmonitor.core.model.BillingCycleCalculator
+import com.myapps.networkmonitor.core.model.MenuBarContentMode
 import com.myapps.networkmonitor.core.model.NetworkIdentity
+import com.myapps.networkmonitor.core.model.NetworkTransportType
 import com.myapps.networkmonitor.core.model.QuotaAlertEvaluator
 import com.myapps.networkmonitor.core.model.SpeedFormatter
+import com.myapps.networkmonitor.core.model.TickerDisplayStyle
+import com.myapps.networkmonitor.core.model.VodafoneAccountState
 import com.myapps.networkmonitor.core.model.VodafoneGatewayMode
 import com.myapps.networkmonitor.core.model.VodafoneGuardEvaluator
 import com.myapps.networkmonitor.core.monitoring.AndroidNetworkIdentifier
@@ -46,6 +53,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -70,13 +78,26 @@ class NetworkMonitorService : Service() {
     private val quotaEvaluator = QuotaAlertEvaluator()
     private lateinit var accumulator: UsageAccumulator
     private var monitorJob: Job? = null
+    private var latencyJob: Job? = null
+    private var upnpJob: Job? = null
+    private var routerPollJob: Job? = null
+    private var vodafoneSyncJob: Job? = null
+    private var telegramPollJob: Job? = null
+
     private var lastLatencyEpochSec = 0L
     private var lastRouterPollEpochSec = 0L
     private var lastVodafoneSyncEpochSec = 0L
     private var lastTelegramPollEpochSec = 0L
     private var lastUpnpPollEpochSec = 0L
     private var lastWidgetUpdateEpochSec = 0L
+    @Volatile
     private var hotSpotBurnSinceVodafoneSync = 0L
+
+    private val sleepFlushReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            serviceScope.launch { runCatching { accumulator.flush(FlushTrigger.SYSTEM_SLEEP) } }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -89,8 +110,9 @@ class NetworkMonitorService : Service() {
             },
         )
         accumulator.start(serviceScope)
+        registerSleepReceiver()
         serviceScope.launch {
-            runtimeHub.loadInitialPersistedState()
+            runtimeHub.ensureLoaded()
             preferencesStore.preferencesFlow.collect { prefs ->
                 runtimeHub.updateState { it.copy(preferences = prefs) }
             }
@@ -111,14 +133,34 @@ class NetworkMonitorService : Service() {
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        serviceScope.launch { runCatching { accumulator.flush(FlushTrigger.TERMINATION) } }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         runtimeHub.updateState { it.copy(isServiceRunning = false) }
+        runCatching { unregisterReceiver(sleepFlushReceiver) }
         monitorJob?.cancel()
+        val acc = if (::accumulator.isInitialized) accumulator else null
+        if (acc != null) {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { runCatching { acc.stop() } }
+        }
         serviceScope.cancel()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun registerSleepReceiver() {
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(this, sleepFlushReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        }
+    }
 
     private fun startForegroundNotification() {
         val notif = buildTickerNotification("Monitoring started...", 0.0, 0.0)
@@ -163,7 +205,7 @@ class NetworkMonitorService : Service() {
         val vpnSnap = vpnGuardController.snapshot.value
         val appRules = runtimeHub.uiState.value.appRules
         val liveApps = perAppMonitor.sampleLiveApps(
-            isCellular = identity?.transportType == com.myapps.networkmonitor.core.model.NetworkTransportType.CELLULAR,
+            isCellular = identity?.transportType == NetworkTransportType.CELLULAR,
             pausedPackages = appRules.filter { it.hotspotShieldBlocked }.map { it.appId }.toSet(),
             rulePackages = appRules.map { it.appId }.toSet(),
             vpnUidTotals = vpnSnap.perUidBytes,
@@ -176,18 +218,21 @@ class NetworkMonitorService : Service() {
         val nowSec = nowMs / 1000L
         val nextHistory = (curState.speedHistory + SpeedHistorySample(dlBps, ulBps, nowMs)).takeLast(60)
 
-        // Evaluate Quota & Hotspot Surge alerts
+        // Evaluate Quota & Hotspot Surge alerts with exact billing cycle start
         val notifAllowed = hasPostNotificationsPermission()
+        val locationAllowed = hasLocationOrNearbyWifiPermission()
         val topApp = liveApps.firstOrNull()
         val evalRes = identity?.let { id ->
-            val resetSec = curState.nextResetEpochSec ?: (nowSec + 86_400L)
+            val bDay = netEntity?.billingCycleDay ?: 1
+            val cycleStartSec = BillingCycleCalculator.cycleStartEpochSec(nowSec, bDay)
+            val resetSec = BillingCycleCalculator.nextResetEpochSec(nowSec, bDay)
             quotaEvaluator.evaluate(
                 networkId = id.fingerprintId,
                 networkName = netEntity?.userFriendlyName ?: id.ssid ?: id.interfaceName,
                 isHotspot = id.isHotspot,
                 cycleUsedBytes = curState.cycleUsedBytes,
                 monthlyQuotaBytes = netEntity?.monthlyQuotaBytes,
-                cycleStartEpochSec = resetSec - 30L * 86_400L,
+                cycleStartEpochSec = cycleStartSec,
                 nextResetEpochSec = resetSec,
                 tickBytesDelta = tick?.let { it.bytesInDelta + it.bytesOutDelta } ?: 0L,
                 tickRateBps = dlBps + ulBps,
@@ -197,7 +242,9 @@ class NetworkMonitorService : Service() {
                 nowEpochSec = nowSec,
             )
         }
-        evalRes?.emittedAlerts?.forEach { fireAlertNotification(NetworkMonitorApplication.CHANNEL_QUOTA_ALERTS, it.id.hashCode(), it.title, it.body) }
+        evalRes?.emittedAlerts?.forEach {
+            fireAlertNotification(NetworkMonitorApplication.CHANNEL_QUOTA_ALERTS, it.id.hashCode(), it.title, it.body)
+        }
 
         runtimeHub.updateState { s ->
             s.copy(
@@ -210,36 +257,48 @@ class NetworkMonitorService : Service() {
                 visualAlertState = evalRes?.visualState ?: s.visualAlertState,
                 hasUsageStatsPermission = perAppMonitor.hasUsageStatsPermission(),
                 hasNotificationsPermission = notifAllowed,
+                hasLocationPermission = locationAllowed,
             )
         }
 
-        // Periodic diagnostics, router poll, Vodafone sync & UPnP probe
-        if (nowSec - lastLatencyEpochSec >= 10L) {
-            lastLatencyEpochSec = nowSec
-            val lat = diagnosticsEngine.probeLatency(route?.gatewayIp, route?.physicalNetwork)
-            runtimeHub.updateState { it.copy(latencyStats = lat) }
-        }
+        // Dispatch slow network/router/Vodafone/Telegram jobs asynchronously so 1Hz ticker never stalls
         val routeGatewayIp = route?.gatewayIp
-        if (nowSec - lastUpnpPollEpochSec >= 15L && routeGatewayIp != null) {
-            lastUpnpPollEpochSec = nowSec
-            upnpProbe.probeGateway(routeGatewayIp)
+        val wifiNet = route?.physicalNetwork
+        if (nowSec - lastLatencyEpochSec >= 10L && latencyJob?.isActive != true) {
+            lastLatencyEpochSec = nowSec
+            latencyJob = serviceScope.launch {
+                val lat = runCatching { diagnosticsEngine.probeLatency(routeGatewayIp, wifiNet) }.getOrNull()
+                if (lat != null) runtimeHub.updateState { it.copy(latencyStats = lat) }
+            }
         }
-        if (nowSec - lastRouterPollEpochSec >= 10L && routeGatewayIp != null && route?.transportType == com.myapps.networkmonitor.core.model.NetworkTransportType.WIFI) {
+        if (nowSec - lastUpnpPollEpochSec >= 15L && routeGatewayIp != null && upnpJob?.isActive != true) {
+            lastUpnpPollEpochSec = nowSec
+            upnpJob = serviceScope.launch {
+                runCatching { upnpProbe.probeGateway(routeGatewayIp) }
+            }
+        }
+        if (nowSec - lastRouterPollEpochSec >= 10L &&
+            routeGatewayIp != null &&
+            route?.transportType == NetworkTransportType.WIFI &&
+            routerPollJob?.isActive != true
+        ) {
             lastRouterPollEpochSec = nowSec
-            val rSnap = hiLinkClient.fetchTelemetry(routeGatewayIp, wifiNetwork = route.physicalNetwork)
-            if (rSnap != null) runtimeHub.updateState { it.copy(routerSnapshot = rSnap) }
+            routerPollJob = serviceScope.launch {
+                val rSnap = runCatching { hiLinkClient.fetchTelemetry(routeGatewayIp, wifiNetwork = wifiNet) }.getOrNull()
+                if (rSnap != null) runtimeHub.updateState { it.copy(routerSnapshot = rSnap) }
+            }
         }
 
-        evaluateAndRunVodafoneGuard(nowSec, identity?.isHotspot == true)
+        evaluateAndDispatchVodafoneGuard(nowSec, identity?.isHotspot == true)
 
         updateTickerNotification(identity, dlBps, ulBps)
         if (nowSec - lastWidgetUpdateEpochSec >= 30L) {
             lastWidgetUpdateEpochSec = nowSec
-            runCatching { VodafoneGlanceWidget().updateAll(applicationContext) }
+            serviceScope.launch { runCatching { VodafoneGlanceWidget().updateAll(applicationContext) } }
         }
     }
 
-    private suspend fun evaluateAndRunVodafoneGuard(
+    private suspend fun evaluateAndDispatchVodafoneGuard(
         nowSec: Long,
         isProtectedActive: Boolean,
     ) {
@@ -264,49 +323,69 @@ class NetworkMonitorService : Service() {
                 fireAlertNotification(NetworkMonitorApplication.CHANNEL_VODAFONE_GUARD, a.id.hashCode(), a.title, a.body)
                 if (state.companionConfig.isTelegramConfigured) {
                     val tgMsg = VodafoneCompanionSyncClient.formatTelegramAlertMessage(a, state.metadata)
-                    runCatching {
-                        companionClient.sendTelegramMessage(
-                            state.companionConfig.telegramBotToken,
-                            state.companionConfig.telegramChatId,
-                            tgMsg,
-                        )
+                    serviceScope.launch {
+                        runCatching {
+                            companionClient.sendTelegramMessage(
+                                state.companionConfig.telegramBotToken,
+                                state.companionConfig.telegramChatId,
+                                tgMsg,
+                            )
+                        }
                     }
                 }
             }
             if (guardResult.shouldTriggerCutoff && state.guardConfig.macHotspotCutoffEnabled) {
                 runtimeHub.setGatewayModeAndNotify(VodafoneGatewayMode.KILL_SWITCH)
-                vpnGuardController.setGuardMode(VodafoneGatewayMode.KILL_SWITCH, state.gatewayConfig.customBlockedDomains)
+                vpnGuardController.setGuardMode(
+                    VodafoneGatewayMode.KILL_SWITCH,
+                    runtimeHub.uiState.value.vodafoneState.gatewayConfig.customBlockedDomains,
+                )
             }
-            runtimeHub.persistVodafoneState(state.copy(trackerState = guardResult.updatedTracker))
+            // Re-read freshest state so KILL_SWITCH or UI edits are never clobbered
+            val freshest = runtimeHub.uiState.value.vodafoneState
+            runtimeHub.persistVodafoneState(freshest.copy(trackerState = guardResult.updatedTracker))
         }
 
         val syncPeriodSec = guardResult.recommendedSyncIntervalSeconds.toLong().coerceAtLeast(30L)
-        if (state.syncEnabled && state.metadata.capturedRequests.isNotEmpty() && nowSec - lastVodafoneSyncEpochSec >= syncPeriodSec) {
+        if (state.syncEnabled &&
+            state.metadata.capturedRequests.isNotEmpty() &&
+            nowSec - lastVodafoneSyncEpochSec >= syncPeriodSec &&
+            vodafoneSyncJob?.isActive != true
+        ) {
             lastVodafoneSyncEpochSec = nowSec
-            val outcome = vodafoneSyncEngine.syncVodafoneAccount(state, nowSec)
-            hotSpotBurnSinceVodafoneSync = 0L
-            val nextVfState = state.copy(
-                metadata = outcome.metadata,
-                oauthSession = outcome.updatedOAuthSession ?: state.oauthSession,
-                lastSyncAtEpochSec = outcome.syncedAtEpochSec,
-                lastStatus = outcome.lastErrorMessage ?: "OK",
-                lastSyncHadAuthError = outcome.authFailureCount > 0,
-            )
-            runtimeHub.persistVodafoneState(nextVfState)
+            vodafoneSyncJob = serviceScope.launch {
+                val snapState = runtimeHub.uiState.value.vodafoneState
+                val outcome = runCatching { vodafoneSyncEngine.syncVodafoneAccount(snapState, nowSec) }.getOrNull()
+                    ?: return@launch
+                hotSpotBurnSinceVodafoneSync = 0L
+                val currentLatest = runtimeHub.uiState.value.vodafoneState
+                runtimeHub.persistVodafoneState(
+                    currentLatest.copy(
+                        metadata = outcome.metadata,
+                        oauthSession = outcome.updatedOAuthSession ?: currentLatest.oauthSession,
+                        lastSyncAtEpochSec = outcome.syncedAtEpochSec,
+                        lastStatus = outcome.lastErrorMessage ?: "OK",
+                        lastSyncHadAuthError = outcome.authFailureCount > 0,
+                    )
+                )
+            }
         }
 
         val latestState = runtimeHub.uiState.value.vodafoneState
         if (latestState.companionConfig.isTelegramConfigured &&
             latestState.companionConfig.telegramPollingEnabled &&
-            nowSec - lastTelegramPollEpochSec >= 20L
+            nowSec - lastTelegramPollEpochSec >= 20L &&
+            telegramPollJob?.isActive != true
         ) {
             lastTelegramPollEpochSec = nowSec
-            pollAndHandleTelegramCommands(latestState, nowSec)
+            telegramPollJob = serviceScope.launch {
+                pollAndHandleTelegramCommands(latestState, nowSec)
+            }
         }
     }
 
     private suspend fun pollAndHandleTelegramCommands(
-        initialState: com.myapps.networkmonitor.core.model.VodafoneAccountState,
+        initialState: VodafoneAccountState,
         nowSec: Long,
     ) {
         val cfg = initialState.companionConfig
@@ -320,22 +399,24 @@ class NetworkMonitorService : Service() {
 
         if (poll.commands.isEmpty() && poll.nextUpdateId == cfg.telegramLastUpdateId) return
 
-        var updated = initialState
+        var updated = runtimeHub.uiState.value.vodafoneState
         for (cmd in poll.commands) {
             cmd.callbackQueryId?.let { cbId ->
                 runCatching { companionClient.answerTelegramCallback(cfg.telegramBotToken, cbId) }
             }
             when (cmd.command) {
                 VodafoneTelegramCommand.REFRESH -> {
-                    val outcome = vodafoneSyncEngine.syncVodafoneAccount(updated, nowSec)
-                    hotSpotBurnSinceVodafoneSync = 0L
-                    updated = updated.copy(
-                        metadata = outcome.metadata,
-                        oauthSession = outcome.updatedOAuthSession ?: updated.oauthSession,
-                        lastSyncAtEpochSec = outcome.syncedAtEpochSec,
-                        lastStatus = outcome.lastErrorMessage ?: "OK",
-                        lastSyncHadAuthError = outcome.authFailureCount > 0,
-                    )
+                    val outcome = runCatching { vodafoneSyncEngine.syncVodafoneAccount(updated, nowSec) }.getOrNull()
+                    if (outcome != null) {
+                        hotSpotBurnSinceVodafoneSync = 0L
+                        updated = runtimeHub.uiState.value.vodafoneState.copy(
+                            metadata = outcome.metadata,
+                            oauthSession = outcome.updatedOAuthSession ?: updated.oauthSession,
+                            lastSyncAtEpochSec = outcome.syncedAtEpochSec,
+                            lastStatus = outcome.lastErrorMessage ?: "OK",
+                            lastSyncHadAuthError = outcome.authFailureCount > 0,
+                        )
+                    }
                     val msg = VodafoneCompanionSyncClient.formatTelegramStatusMessage(
                         updated,
                         updated.metadata.remainingDataBytes,
@@ -379,9 +460,24 @@ class NetworkMonitorService : Service() {
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val unit = runtimeHub.uiState.value.preferences.speedDisplayUnit
-        val title = "↓ ${SpeedFormatter.format(dlBps, unit)}   ↑ ${SpeedFormatter.format(ulBps, unit)}"
-        return NotificationCompat.Builder(this, NetworkMonitorApplication.CHANNEL_LIVE_TICKER)
+        val cur = runtimeHub.uiState.value
+        val unit = cur.preferences.speedDisplayUnit
+        val dlStr = SpeedFormatter.format(dlBps, unit)
+        val ulStr = SpeedFormatter.format(ulBps, unit)
+        val title = when (cur.preferences.contentMode) {
+            MenuBarContentMode.DOWN_ONLY -> "↓ $dlStr"
+            MenuBarContentMode.DOWN_UP_PING -> {
+                val ping = cur.latencyStats.internetPingMs?.let { "${it.toInt()}ms" } ?: "--ms"
+                "↓ $dlStr  ↑ $ulStr  • $ping"
+            }
+            MenuBarContentMode.DOWN_UP_REMAINING -> {
+                val rem = (cur.vodafoneEffectiveDataBytes ?: cur.vodafoneState.metadata.remainingDataBytes)
+                    ?.let { SpeedFormatter.formatDataVolume(it) } ?: "--"
+                "↓ $dlStr  ↑ $ulStr  • $rem"
+            }
+            MenuBarContentMode.DOWN_AND_UP -> "↓ $dlStr   ↑ $ulStr"
+        }
+        val builder = NotificationCompat.Builder(this, NetworkMonitorApplication.CHANNEL_LIVE_TICKER)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(title)
             .setContentText(subtitle)
@@ -389,7 +485,10 @@ class NetworkMonitorService : Service() {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setContentIntent(pi)
-            .build()
+        if (cur.preferences.tickerStyle == TickerDisplayStyle.STACKED_TWO_LINE) {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText("↓ $dlStr\n↑ $ulStr\n$subtitle"))
+        }
+        return builder.build()
     }
 
     private fun fireAlertNotification(channelId: String, id: Int, title: String, body: String) {
@@ -419,6 +518,13 @@ class NetworkMonitorService : Service() {
             true
         }
 
+    private fun hasLocationOrNearbyWifiPermission(): Boolean {
+        val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (fine) return true
+        return Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED
+    }
+
     companion object {
         const val ACTION_START = "com.myapps.networkmonitor.SERVICE_START"
         const val ACTION_STOP = "com.myapps.networkmonitor.SERVICE_STOP"
@@ -428,12 +534,21 @@ class NetworkMonitorService : Service() {
 
 class BootCompletedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action in setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED)) {
-            runCatching {
-                val svc = Intent(context, NetworkMonitorService::class.java).apply {
-                    action = NetworkMonitorService.ACTION_START
+        if (intent.action !in setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED)) return
+        val pendingResult = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val enabled = runCatching {
+                    PreferencesStore(context.applicationContext).preferencesFlow.first().launchAtBootEnabled
+                }.getOrDefault(true)
+                if (enabled) {
+                    val svc = Intent(context, NetworkMonitorService::class.java).apply {
+                        action = NetworkMonitorService.ACTION_START
+                    }
+                    ContextCompat.startForegroundService(context, svc)
                 }
-                ContextCompat.startForegroundService(context, svc)
+            } finally {
+                pendingResult.finish()
             }
         }
     }
