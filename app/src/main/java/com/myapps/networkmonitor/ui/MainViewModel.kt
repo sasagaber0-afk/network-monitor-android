@@ -2,6 +2,7 @@ package com.myapps.networkmonitor.ui
 
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -67,6 +68,14 @@ class MainViewModel @Inject constructor(
     val uiState: StateFlow<DashboardUiState> = runtimeHub.uiState
 
     val isSelfUpdateSupported: Boolean get() = appUpdater.isSelfUpdateSupported && BuildConfig.SELF_UPDATE_ENABLED
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { runtimeHub.ensureLoaded() }.onFailure { err ->
+                Log.w("MainViewModel", "Initial UI hydration warning: ${err.javaClass.simpleName}")
+            }
+        }
+    }
 
     fun clearBannerMessage() {
         runtimeHub.updateState { it.copy(statusBannerMessage = null, routerActionMessage = null) }

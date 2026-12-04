@@ -1,8 +1,11 @@
 package com.myapps.networkmonitor.core.database
 
 import android.content.Context
+import android.util.Log
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.myapps.networkmonitor.core.model.MenuBarContentMode
@@ -16,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -25,7 +29,15 @@ import java.time.Instant
 import javax.inject.Inject
 import javax.inject.Singleton
 
-private val Context.dataStore by preferencesDataStore(name = "network_monitor_prefs")
+private const val PREFS_TAG = "NetworkMonitorPrefs"
+
+private val Context.dataStore by preferencesDataStore(
+    name = "network_monitor_prefs",
+    corruptionHandler = ReplaceFileCorruptionHandler { err ->
+        Log.w(PREFS_TAG, "Preferences DataStore corrupted (${err.javaClass.simpleName}); resetting to defaults")
+        emptyPreferences()
+    },
+)
 
 data class UserPreferences(
     val tickerStyle: TickerDisplayStyle = TickerDisplayStyle.SINGLE_LINE,
@@ -49,7 +61,12 @@ class PreferencesStore @Inject constructor(
         val LAUNCH_AT_BOOT = booleanPreferencesKey("launchAtBoot")
     }
 
-    val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { prefs ->
+    val preferencesFlow: Flow<UserPreferences> = context.dataStore.data
+        .catch { err ->
+            Log.w(PREFS_TAG, "Preferences read failed (${err.javaClass.simpleName}); emitting defaults")
+            emit(emptyPreferences())
+        }
+        .map { prefs ->
         UserPreferences(
             tickerStyle = TickerDisplayStyle.entries.firstOrNull { it.wireValue == prefs[Keys.TICKER_STYLE] }
                 ?: TickerDisplayStyle.SINGLE_LINE,

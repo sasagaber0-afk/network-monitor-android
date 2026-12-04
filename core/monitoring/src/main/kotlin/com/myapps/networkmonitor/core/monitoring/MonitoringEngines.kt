@@ -92,20 +92,23 @@ class AndroidTrafficMonitor @Inject constructor() {
 class AndroidRouteResolver @Inject constructor(
     @ApplicationContext private val context: Context,
 ) {
-    private val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-    private val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+    private val cm: ConnectivityManager? =
+        context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    private val wifiManager: WifiManager? =
+        context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
     fun resolveCurrentRoute(): ResolvedRoute? {
-        val activeNetwork = cm.activeNetwork ?: return null
-        val activeCaps = cm.getNetworkCapabilities(activeNetwork) ?: return null
+        val connectivity = cm ?: return null
+        val activeNetwork = runCatching { connectivity.activeNetwork }.getOrNull() ?: return null
+        val activeCaps = runCatching { connectivity.getNetworkCapabilities(activeNetwork) }.getOrNull() ?: return null
         val isVpnActive = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
 
         var targetNetwork: Network = activeNetwork
         var targetCaps: NetworkCapabilities = activeCaps
         if (isVpnActive) {
             @Suppress("DEPRECATION")
-            val physical = cm.allNetworks.firstOrNull { net ->
-                val c = cm.getNetworkCapabilities(net) ?: return@firstOrNull false
+            val physical = runCatching { connectivity.allNetworks }.getOrNull()?.firstOrNull { net ->
+                val c = runCatching { connectivity.getNetworkCapabilities(net) }.getOrNull() ?: return@firstOrNull false
                 !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
                     c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                     (c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
@@ -115,11 +118,12 @@ class AndroidRouteResolver @Inject constructor(
             }
             if (physical != null) {
                 targetNetwork = physical
-                targetCaps = cm.getNetworkCapabilities(physical) ?: activeCaps
+                targetCaps = runCatching { connectivity.getNetworkCapabilities(physical) }.getOrNull() ?: activeCaps
             }
         }
 
-        val linkProps: LinkProperties = cm.getLinkProperties(targetNetwork) ?: return null
+        val linkProps: LinkProperties = runCatching { connectivity.getLinkProperties(targetNetwork) }.getOrNull()
+            ?: return null
         val ifaceName = linkProps.interfaceName ?: "net0"
 
         var localIpv4: String? = null
@@ -173,7 +177,7 @@ class AndroidRouteResolver @Inject constructor(
         val info: WifiInfo? = if (Build.VERSION.SDK_INT >= 29 && caps.transportInfo is WifiInfo) {
             caps.transportInfo as WifiInfo
         } else {
-            runCatching { wifiManager.connectionInfo }.getOrNull()
+            runCatching { wifiManager?.connectionInfo }.getOrNull()
         }
         val rawSsid = info?.ssid?.trim()?.removePrefix("\"")?.removeSuffix("\"")
         val cleanSsid = rawSsid?.takeIf {
@@ -183,9 +187,12 @@ class AndroidRouteResolver @Inject constructor(
         return cleanSsid to cleanBssid
     }
 
-    fun readActiveDnsServers(network: Network? = cm.activeNetwork): List<String> {
-        network ?: return emptyList()
-        return cm.getLinkProperties(network)?.dnsServers?.mapNotNull { it.hostAddress } ?: emptyList()
+    fun readActiveDnsServers(network: Network? = null): List<String> {
+        val connectivity = cm ?: return emptyList()
+        val target = network ?: runCatching { connectivity.activeNetwork }.getOrNull() ?: return emptyList()
+        return runCatching {
+            connectivity.getLinkProperties(target)?.dnsServers?.mapNotNull { it.hostAddress }
+        }.getOrNull() ?: emptyList()
     }
 }
 
@@ -250,21 +257,26 @@ class AndroidNetworkIdentifier @Inject constructor(
 class AndroidPerAppTrafficMonitor @Inject constructor(
     @ApplicationContext private val context: Context,
 ) {
-    private val statsManager = context.getSystemService(Context.NETWORK_STATS_SERVICE) as NetworkStatsManager
-    private val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+    private val statsManager: NetworkStatsManager? =
+        context.getSystemService(Context.NETWORK_STATS_SERVICE) as? NetworkStatsManager
+    private val appOps: AppOpsManager? =
+        context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager
     private val pm = context.packageManager
     private val labelCache = LinkedHashMap<Int, Pair<String, String>>(128, 0.75f, true)
     private val baselineUidBytes = mutableMapOf<Int, Pair<Long, Long>>()
     private var lastSampleMs = 0L
 
     fun hasUsageStatsPermission(): Boolean {
-        val mode = if (Build.VERSION.SDK_INT >= 29) {
-            appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
-        } else {
-            @Suppress("DEPRECATION")
-            appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
-        }
-        return mode == AppOpsManager.MODE_ALLOWED
+        val ops = appOps ?: return false
+        return runCatching {
+            val mode = if (Build.VERSION.SDK_INT >= 29) {
+                ops.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+            } else {
+                @Suppress("DEPRECATION")
+                ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+            }
+            mode == AppOpsManager.MODE_ALLOWED
+        }.getOrDefault(false)
     }
 
     fun resolveAppMetadata(uid: Int): Pair<String, String> {
@@ -294,10 +306,11 @@ class AndroidPerAppTrafficMonitor @Inject constructor(
         val startMs = (now - 86_400_000L).coerceAtLeast(0L)
         val uidTotals = mutableMapOf<Int, Pair<Long, Long>>()
 
-        if (hasUsageStatsPermission()) {
+        val mgr = statsManager
+        if (mgr != null && hasUsageStatsPermission()) {
             val netType = if (isCellular) ConnectivityManager.TYPE_MOBILE else ConnectivityManager.TYPE_WIFI
             runCatching {
-                val stats = statsManager.querySummary(netType, null, startMs, now)
+                val stats = mgr.querySummary(netType, null, startMs, now)
                 val bucket = NetworkStats.Bucket()
                 while (stats.hasNextBucket()) {
                     stats.getNextBucket(bucket)
@@ -463,7 +476,8 @@ class UPnPRouterTrafficProbe @Inject constructor(
     }.getOrNull()
 
     private suspend fun discoverSsdpDescriptionUrls(gatewayIp: String): List<String> = withTimeoutOrNull(1300L) {
-        val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            ?: return@withTimeoutOrNull emptyList()
         val lock = wifi.createMulticastLock("nm-ssdp-lock").apply { setReferenceCounted(false) }
         val found = mutableListOf<String>()
         try {

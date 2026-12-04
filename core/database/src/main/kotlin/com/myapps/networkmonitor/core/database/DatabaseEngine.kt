@@ -2,6 +2,8 @@ package com.myapps.networkmonitor.core.database
 
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteDatabaseCorruptException
+import android.util.Log
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
@@ -63,25 +65,86 @@ abstract class UsageStoreDatabase : RoomDatabase() {
     }
 }
 
+private const val TAG = "NetworkMonitorDB"
+
+object DatabaseOpenPragmas {
+    const val PRAGMA_SYNCHRONOUS = "PRAGMA synchronous=NORMAL;"
+    const val PRAGMA_TEMP_STORE = "PRAGMA temp_store=MEMORY;"
+    const val PRAGMA_WAL_AUTOCHECKPOINT = "PRAGMA wal_autocheckpoint=200;"
+
+    fun configureOnOpen(db: SupportSQLiteDatabase) {
+        runCatching {
+            db.setForeignKeyConstraintsEnabled(true)
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to enable foreign keys: ${err.javaClass.simpleName}: ${err.message}")
+        }
+
+        // PRAGMA wal_autocheckpoint=200 (and similar setters) return a cursor row in SQLite;
+        // Android's SQLiteDatabase.execSQL rejects result-returning statements, so query() safely.
+        val tuningPragmas = listOf(
+            PRAGMA_SYNCHRONOUS,
+            PRAGMA_TEMP_STORE,
+            PRAGMA_WAL_AUTOCHECKPOINT,
+        )
+        for (pragma in tuningPragmas) {
+            runCatching {
+                db.query(pragma).use { cursor -> cursor.moveToFirst() }
+            }.onFailure { err ->
+                Log.w(TAG, "Non-fatal PRAGMA failure ($pragma): ${err.javaClass.simpleName}: ${err.message}")
+            }
+        }
+    }
+}
+
 object DatabaseIntegrityGuard {
-    fun quarantineIfCorrupt(dbFile: File, nowEpochMs: Long = System.currentTimeMillis()): Boolean {
-        if (!dbFile.exists()) return false
-        val isHealthy = runCatching {
-            SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
-                db.rawQuery("PRAGMA quick_check;", null).use { cursor ->
-                    cursor.moveToFirst() && cursor.getString(0).equals("ok", ignoreCase = true)
-                }
+    private val SQLITE_MAGIC_HEADER = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
+
+    private fun hasValidSqliteHeader(dbFile: File): Boolean {
+        if (dbFile.length() == 0L) return false
+        if (dbFile.length() < SQLITE_MAGIC_HEADER.size) return false
+        return runCatching {
+            dbFile.inputStream().use { input ->
+                val buf = ByteArray(SQLITE_MAGIC_HEADER.size)
+                val read = input.read(buf)
+                read == SQLITE_MAGIC_HEADER.size && buf.contentEquals(SQLITE_MAGIC_HEADER)
             }
         }.getOrDefault(false)
-        if (isHealthy) return false
+    }
+
+    fun quarantineIfCorrupt(dbFile: File, nowEpochMs: Long = System.currentTimeMillis()): Boolean {
+        if (!dbFile.exists()) return false
+        val isCorrupt = if (!hasValidSqliteHeader(dbFile)) {
+            true
+        } else {
+            try {
+                SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                    db.rawQuery("PRAGMA quick_check;", null).use { cursor ->
+                        !(cursor.moveToFirst() && cursor.getString(0).equals("ok", ignoreCase = true))
+                    }
+                }
+            } catch (_: SQLiteDatabaseCorruptException) {
+                true
+            } catch (err: Throwable) {
+                // Do not wipe a potentially healthy WAL DB on transient lock/uncheckpointed-WAL errors
+                Log.w(TAG, "Non-fatal integrity check warning (${err.javaClass.simpleName}): keeping DB intact")
+                false
+            }
+        }
+        if (!isCorrupt) return false
 
         val suffix = ".corrupt.$nowEpochMs"
-        dbFile.renameTo(File(dbFile.parentFile, dbFile.name + suffix))
+        val quarantined = File(dbFile.parentFile, dbFile.name + suffix)
+        val renamed = dbFile.renameTo(quarantined)
         val wal = File(dbFile.parentFile, "${dbFile.name}-wal")
         if (wal.exists()) wal.renameTo(File(dbFile.parentFile, wal.name + suffix))
         val shm = File(dbFile.parentFile, "${dbFile.name}-shm")
         if (shm.exists()) shm.delete()
-        return true
+        if (renamed) {
+            Log.w(TAG, "Quarantined corrupt SQLite file to ${quarantined.name}")
+        } else {
+            Log.w(TAG, "Failed to rename corrupt SQLite file ${dbFile.name}")
+        }
+        return renamed
     }
 }
 
@@ -380,16 +443,17 @@ object DatabaseModule {
     @Singleton
     fun provideUsageStoreDatabase(@ApplicationContext context: Context): UsageStoreDatabase {
         val dbFile = context.getDatabasePath(UsageStoreDatabase.DB_NAME)
-        DatabaseIntegrityGuard.quarantineIfCorrupt(dbFile)
+        runCatching {
+            DatabaseIntegrityGuard.quarantineIfCorrupt(dbFile)
+        }.onFailure { err ->
+            Log.w(TAG, "Integrity check skipped: ${err.javaClass.simpleName}: ${err.message}")
+        }
         return Room.databaseBuilder(context, UsageStoreDatabase::class.java, UsageStoreDatabase.DB_NAME)
             .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
             .addCallback(object : RoomDatabase.Callback() {
                 override fun onOpen(db: SupportSQLiteDatabase) {
                     super.onOpen(db)
-                    db.execSQL("PRAGMA foreign_keys=ON;")
-                    db.execSQL("PRAGMA synchronous=NORMAL;")
-                    db.execSQL("PRAGMA temp_store=MEMORY;")
-                    db.execSQL("PRAGMA wal_autocheckpoint=200;")
+                    DatabaseOpenPragmas.configureOnOpen(db)
                 }
             })
             .build()

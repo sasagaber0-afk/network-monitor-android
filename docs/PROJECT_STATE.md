@@ -2,8 +2,8 @@
 
 **Last Updated:** 2026-12-04  
 **Repository:** `https://github.com/sasagaber0-afk/network-monitor-android`  
-**Current Execution Wave:** **Waves A–E Complete — Preparing Signed `v1.0.0` GitHub Release**  
-**Current Release Version:** `v1.0.0` (`versionCode = 1000000`)
+**Current Execution Wave:** **P0 Cold-Start Hotfix (`v1.0.1`) — Verifying on GitHub Actions CI**  
+**Current Target Release Version:** `v1.0.1` (`versionCode = 1000100`; previous `v1.0.0` at `99609db` remains preserved)
 
 ---
 
@@ -16,8 +16,9 @@
 - [x] **Wave B (Phases 2–4):** `:core:network`, `:core:monitoring`, `:core:router` (Huawei B535 / HiLink SCRAM-SHA256 + RSA `;enc`), `:core:vodafone` (Keycloak OAuth2, HAR, 6 DXL decoders, cURL/Arabic DOM, WebView bridge) + unit & `MockWebServer` suites.
 - [x] **Wave C (Phases 5–7 Core):** `:core:vpn` (DNS-intercept TUN + fail-closed Kill-Switch + `:18890` local proxy), `:core:companion` (Telegram Bot + Cloudflare Worker), `:core:analytics` (daily rollups, burn forecast, `DatabasePruneWorker`), `:core:updater` (`github` cert-pinned OTA + `play` NoOp).
 - [x] **Wave D (App UI & Surfaces):** Material 3 Compose app (5 bottom tabs + Analytics, Settings, ISP WebView Login + 6 Huawei Router sub-tabs including `F-097` & `F-109`), non-blocking `NetworkMonitorService`, Jetpack Glance Home Widget, Quick Settings Tile, EN/AR RTL layout & resources.
-- [x] **Wave E (Adversarial Audit & Remediation):** Independent read-only security, lifecycle, parity, and test-integrity audit executed; all CRITICAL & HIGH findings plus key MEDIUM findings remediated and verified on GitHub Actions CI.
-- [ ] **Signed Release `v1.0.0` & Physical Phone Acceptance:** Tagging `v1.0.0` on GitHub Actions to publish signed APK + AAB + `SHA256SUMS.txt` + `version.json`; physical phone testing remains **`Pending Phone`**.
+- [x] **Wave E (Adversarial Audit & `v1.0.0` Release):** Published signed `v1.0.0` on GitHub Releases (`99609db`).
+- [x] **P0 Post-Splash Crash Root Cause & `v1.0.1` Remediation:** Diagnosed deterministic `SQLiteException` caused by `db.execSQL("PRAGMA wal_autocheckpoint=200;")` inside `DatabaseModule` `onOpen()` invoked on an unguarded `NetworkMonitorService` startup coroutine; replaced PRAGMA execution with `setForeignKeyConstraintsEnabled(true)` + cursor `query()`, hardened Tink/DataStore/FGS/SystemService/ProGuard cold-start paths, and added 10 regression test scenarios.
+- [ ] **Signed Release `v1.0.1` & Physical Phone Retest:** Verifying on GitHub Actions CI & releasing `v1.0.1`; physical phone testing remains **`Pending Phone`**.
 
 ---
 

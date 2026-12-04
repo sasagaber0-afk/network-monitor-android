@@ -397,7 +397,7 @@ class NetworkMonitorVpnService : VpnService() {
             return
         }
 
-        promoteToForeground(mode)
+        if (!promoteToForeground(mode)) return
 
         val builder = Builder()
             .setSession("NetworkMonitor Guard (${mode.wireValue})")
@@ -427,7 +427,13 @@ class NetworkMonitorVpnService : VpnService() {
         tunInterface = pfd
         controller.setVpnRunning(true)
 
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (cm == null) {
+            stopVpn()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
         readerJob = serviceScope.launch {
             runTunLoop(pfd, cm)
         }
@@ -575,7 +581,7 @@ class NetworkMonitorVpnService : VpnService() {
         return null
     }
 
-    private fun promoteToForeground(mode: VodafoneGatewayMode) {
+    private fun promoteToForeground(mode: VodafoneGatewayMode): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
             nm?.createNotificationChannel(
@@ -591,10 +597,17 @@ class NetworkMonitorVpnService : VpnService() {
             .setOngoing(true)
             .setSilent(true)
             .build()
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIF_ID_VPN, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIF_ID_VPN, notif)
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIF_ID_VPN, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID_VPN, notif)
+            }
+            true
+        }.getOrElse { err ->
+            android.util.Log.w("NetworkMonitorVpn", "VPN foreground promote failed: ${err.javaClass.simpleName}: ${err.message}")
+            stopSelf()
+            false
         }
     }
 

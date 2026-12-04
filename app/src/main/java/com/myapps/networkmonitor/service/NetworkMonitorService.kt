@@ -14,6 +14,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.glance.appwidget.updateAll
@@ -47,12 +48,14 @@ import com.myapps.networkmonitor.core.vodafone.VodafoneQuotaSyncEngine
 import com.myapps.networkmonitor.core.vpn.VpnGuardController
 import com.myapps.networkmonitor.widget.VodafoneGlanceWidget
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -74,7 +77,10 @@ class NetworkMonitorService : Service() {
     @Inject lateinit var companionClient: VodafoneCompanionSyncClient
     @Inject lateinit var vpnGuardController: VpnGuardController
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val coroutineErrorHandler = CoroutineExceptionHandler { _, err ->
+        Log.e(TAG, "Uncaught service coroutine exception: ${err.javaClass.simpleName}: ${err.message}")
+    }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + coroutineErrorHandler)
     private val quotaEvaluator = QuotaAlertEvaluator()
     private lateinit var accumulator: UsageAccumulator
     private var monitorJob: Job? = null
@@ -92,6 +98,8 @@ class NetworkMonitorService : Service() {
     private var lastWidgetUpdateEpochSec = 0L
     @Volatile
     private var hotSpotBurnSinceVodafoneSync = 0L
+    @Volatile
+    private var foregroundDisallowed = false
 
     private val sleepFlushReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -101,6 +109,14 @@ class NetworkMonitorService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        Log.i(TAG, "NetworkMonitorService.onCreate start")
+        if (!startForegroundNotification()) {
+            foregroundDisallowed = true
+            Log.w(TAG, "Foreground service transition disallowed; stopping background service gracefully")
+            stopSelf()
+            return
+        }
+        foregroundDisallowed = false
         accumulator = UsageAccumulator(
             onEnsureNetwork = { net -> repository.ensureNetwork(net) },
             onFlushBuckets = { buckets -> repository.flushHourlyBuckets(buckets) },
@@ -112,16 +128,24 @@ class NetworkMonitorService : Service() {
         accumulator.start(serviceScope)
         registerSleepReceiver()
         serviceScope.launch {
-            runtimeHub.ensureLoaded()
-            preferencesStore.preferencesFlow.collect { prefs ->
-                runtimeHub.updateState { it.copy(preferences = prefs) }
+            runCatching { runtimeHub.ensureLoaded() }.onFailure { err ->
+                Log.e(TAG, "Initial state hydration failed: ${err.javaClass.simpleName}: ${err.message}")
             }
+            preferencesStore.preferencesFlow
+                .catch { err -> Log.w(TAG, "Preferences flow error: ${err.javaClass.simpleName}") }
+                .collect { prefs ->
+                    runtimeHub.updateState { it.copy(preferences = prefs) }
+                }
         }
-        startForegroundNotification()
         startMonitoringLoop()
+        Log.i(TAG, "NetworkMonitorService.onCreate complete")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (foregroundDisallowed) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_STOP) {
             serviceScope.launch {
                 runCatching { accumulator.stop() }
@@ -162,14 +186,21 @@ class NetworkMonitorService : Service() {
         }
     }
 
-    private fun startForegroundNotification() {
-        val notif = buildTickerNotification("Monitoring started...", 0.0, 0.0)
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIF_ID_TICKER, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIF_ID_TICKER, notif)
+    private fun startForegroundNotification(): Boolean {
+        return runCatching {
+            val notif = buildTickerNotification("Monitoring started...", 0.0, 0.0)
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIF_ID_TICKER, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID_TICKER, notif)
+            }
+            runtimeHub.updateState { it.copy(isServiceRunning = true) }
+            true
+        }.getOrElse { err ->
+            Log.w(TAG, "startForeground failed (${err.javaClass.simpleName}): ${err.message}")
+            runtimeHub.updateState { it.copy(isServiceRunning = false) }
+            false
         }
-        runtimeHub.updateState { it.copy(isServiceRunning = true) }
     }
 
     private fun startMonitoringLoop() {
@@ -438,8 +469,8 @@ class NetworkMonitorService : Service() {
 
     private fun computeAdaptiveDelayMs(): Long {
         if (runtimeHub.isUiForeground) return 1_000L
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        return if (pm.isInteractive) 3_000L else 10_000L
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        return if (pm?.isInteractive != false) 3_000L else 10_000L
     }
 
     private fun updateTickerNotification(identity: NetworkIdentity?, dlBps: Double, ulBps: Double) {
@@ -449,7 +480,9 @@ class NetworkMonitorService : Service() {
         val cycleLabel = SpeedFormatter.formatDataVolume(cur.cycleUsedBytes)
         val subtitle = "$netLabel • Cycle $cycleLabel$vfLabel"
         val nm = getSystemService(NotificationManager::class.java) ?: return
-        nm.notify(NOTIF_ID_TICKER, buildTickerNotification(subtitle, dlBps, ulBps))
+        runCatching {
+            nm.notify(NOTIF_ID_TICKER, buildTickerNotification(subtitle, dlBps, ulBps))
+        }
     }
 
     private fun buildTickerNotification(subtitle: String, dlBps: Double, ulBps: Double): Notification {
@@ -478,7 +511,7 @@ class NetworkMonitorService : Service() {
             MenuBarContentMode.DOWN_AND_UP -> "↓ $dlStr   ↑ $ulStr"
         }
         val builder = NotificationCompat.Builder(this, NetworkMonitorApplication.CHANNEL_LIVE_TICKER)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_network_monitor)
             .setContentTitle(title)
             .setContentText(subtitle)
             .setOngoing(true)
@@ -501,14 +534,14 @@ class NetworkMonitorService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notif = NotificationCompat.Builder(this, channelId)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_network_monitor)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setAutoCancel(true)
             .setContentIntent(pi)
             .build()
-        nm.notify(id, notif)
+        runCatching { nm.notify(id, notif) }
     }
 
     private fun hasPostNotificationsPermission(): Boolean =
@@ -526,6 +559,7 @@ class NetworkMonitorService : Service() {
     }
 
     companion object {
+        private const val TAG = "NetworkMonitorSvc"
         const val ACTION_START = "com.myapps.networkmonitor.SERVICE_START"
         const val ACTION_STOP = "com.myapps.networkmonitor.SERVICE_STOP"
         private const val NOTIF_ID_TICKER = 1001
@@ -545,7 +579,11 @@ class BootCompletedReceiver : BroadcastReceiver() {
                     val svc = Intent(context, NetworkMonitorService::class.java).apply {
                         action = NetworkMonitorService.ACTION_START
                     }
-                    ContextCompat.startForegroundService(context, svc)
+                    runCatching {
+                        ContextCompat.startForegroundService(context, svc)
+                    }.onFailure { err ->
+                        Log.w("NetworkMonitorBoot", "Boot FGS start skipped: ${err.javaClass.simpleName}: ${err.message}")
+                    }
                 }
             } finally {
                 pendingResult.finish()

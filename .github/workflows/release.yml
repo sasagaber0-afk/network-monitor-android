@@ -114,6 +114,13 @@ jobs:
           cp "$RAW_AAB" "dist/${AAB_NAME}"
 
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n 1)
+          BADGING=$("$AAPT2" dump badging "dist/${APK_NAME}" | head -n 3)
+          echo "$BADGING"
+          echo "$BADGING" | grep -q "name='com.myapps.networkmonitor'"
+          echo "$BADGING" | grep -q "versionCode='${VCODE}'"
+          echo "$BADGING" | grep -q "versionName='${VER}'"
+
           "$APKSIGNER" verify --verbose --print-certs "dist/${APK_NAME}"
 
           CERT_SHA256=$("$APKSIGNER" verify --print-certs "dist/${APK_NAME}" | grep -m1 "certificate SHA-256 digest:" | awk '{print $NF}' | tr '[:upper:]' '[:lower:]')

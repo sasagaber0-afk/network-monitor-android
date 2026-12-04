@@ -1,5 +1,6 @@
 package com.myapps.networkmonitor.service
 
+import android.util.Log
 import com.myapps.networkmonitor.core.analytics.DailyUsagePoint
 import com.myapps.networkmonitor.core.analytics.QuotaForecastSummary
 import com.myapps.networkmonitor.core.companion.VodafoneCompanionSyncClient
@@ -119,27 +120,58 @@ class MonitorRuntimeHub @Inject constructor(
 
     suspend fun ensureLoaded() {
         if (isHydrated) return
-        loadInitialPersistedState()
+        stateMutex.withLock {
+            if (isHydrated) return@withLock
+            performHydrationLocked()
+        }
     }
 
     suspend fun loadInitialPersistedState() = stateMutex.withLock {
-        val vf = repository.loadVodafoneState()
-        val withSecrets = vf?.let { hydrateCompanionSecrets(it) } ?: VodafoneAccountState()
-        val rules = repository.getAppRules()
-        val networks = repository.db.networkDao().getAll()
+        performHydrationLocked()
+    }
+
+    private suspend fun performHydrationLocked() {
+        val vf = runCatching { repository.loadVodafoneState() }
+            .onFailure { err -> Log.e(TAG, "Failed loading Vodafone state: ${err.javaClass.simpleName}") }
+            .getOrNull()
+        val withSecrets = vf?.let {
+            runCatching { hydrateCompanionSecrets(it) }
+                .onFailure { err -> Log.w(TAG, "Failed hydrating companion secrets: ${err.javaClass.simpleName}") }
+                .getOrDefault(it)
+        } ?: VodafoneAccountState()
+        val rules = runCatching { repository.getAppRules() }
+            .onFailure { err -> Log.e(TAG, "Failed loading app rules: ${err.javaClass.simpleName}") }
+            .getOrDefault(emptyList())
+        val networks = runCatching { repository.db.networkDao().getAll() }
+            .onFailure { err -> Log.e(TAG, "Failed loading networks: ${err.javaClass.simpleName}") }
+            .getOrDefault(emptyList())
         val activeGw = _uiState.value.activeNetwork?.gatewayIp ?: networks.firstOrNull { !it.gatewayIp.isNullOrBlank() }?.gatewayIp
+        val hasRouterPwd = activeGw?.let { gw ->
+            runCatching {
+                !secretVault.getSecret(TinkSecretVault.routerPasswordKey(gw)).isNullOrEmpty()
+            }.onFailure { err ->
+                Log.w(TAG, "Failed reading router credential state: ${err.javaClass.simpleName}")
+            }.getOrDefault(false)
+        } ?: false
         _uiState.update {
             it.copy(
                 vodafoneState = withSecrets,
                 vodafoneEffectiveDataBytes = withSecrets.metadata.remainingDataBytes,
                 appRules = rules,
                 knownNetworks = networks,
-                routerHasSavedPassword = activeGw?.let { gw ->
-                    !secretVault.getSecret(TinkSecretVault.routerPasswordKey(gw)).isNullOrEmpty()
-                } ?: false,
+                routerHasSavedPassword = hasRouterPwd,
             )
         }
+        Log.i(
+            TAG,
+            "Hydrated initial state: networks=${networks.size}, rules=${rules.size}, " +
+                "vodafoneConfigured=${withSecrets.syncEnabled}",
+        )
         isHydrated = true
+    }
+
+    private companion object {
+        const val TAG = "MonitorRuntimeHub"
     }
 
     suspend fun persistVodafoneState(state: VodafoneAccountState) = stateMutex.withLock {

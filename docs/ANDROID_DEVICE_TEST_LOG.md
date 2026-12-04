@@ -7,12 +7,12 @@
 ## Device Profile (To Be Recorded on First Install)
 - **Phone Model / OEM:** _Pending user installation_
 - **Android OS Version / API:** _Pending_
-- **APK Version Installed:** _Pending (`v1.0.0-github-release.apk`)_
+- **APK Version Installed:** _Pending (`v1.0.1-github-release.apk`; `v1.0.0` crashed immediately after splash screen on 2 physical devices)_
 
 ## Mandatory Physical Device Verification Checklist
 
 ### Track 1: Core Monitoring, Permissions & UI
-- [ ] Fresh install of `NetworkMonitor-v1.0.0-github-release.apk` succeeds cleanly with valid signature.
+- [ ] Fresh install of `NetworkMonitor-v1.0.1-github-release.apk` launches cleanly past splash screen to the Overview screen on physical devices.
 - [ ] `POST_NOTIFICATIONS`, `ACCESS_FINE_LOCATION`/`NEARBY_WIFI_DEVICES`, and `PACKAGE_USAGE_STATS` (`Usage Access`) grants unlock SSID, BSSID fingerprint, and per-app history cleanly.
 - [ ] Persistent Foreground Notification displays live `▼` / `▲` rates with zero visual jump and Quick Settings Tile toggles Guard state.
 - [ ] 60s Live Sparkline, `SESSION` reset (`<1ms`), `TODAY` hero, `Networks` breakdown, `Analytics` 24h/7d/30d charts, CSV export (SAF), and `.sqlite` backup work accurately.
@@ -37,4 +37,5 @@
 ## Test Session Log
 | Date | Release Tag | Device | Reviewer | Result Summary |
 |---|---|---|---|---|
-| 2026-12-04 | `v1.0.0` | Pending | User (Android Phone) | CI build, Detekt, 14 unit test suites, independent audit remediation, and signed `v1.0.0` APK/AAB ready for physical phone acceptance |
+| 2026-12-04 | `v1.0.0` | 2 Physical Devices | User (Android Phones) | **FAILED (P0 Post-Splash Crash):** App crashed right after splash screen before main UI rendered on two phones. Root cause traced to `db.execSQL("PRAGMA wal_autocheckpoint=200;")` throwing `SQLiteException` inside unguarded `NetworkMonitorService` startup coroutine. |
+| 2026-12-04 | `v1.0.1` | Pending | User (Android Phones) | P0 fix (`DatabaseOpenPragmas` cursor `query()` + cold-start hardening + 10 regression test scenarios) preparing for CI verification & signed `v1.0.1` release. |
