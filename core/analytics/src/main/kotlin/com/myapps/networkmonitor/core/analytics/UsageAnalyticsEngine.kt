@@ -4,7 +4,7 @@ import android.content.Context
 import androidx.hilt.work.HiltWorker
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
-import com.myapps.networkmonitor.core.database.HourlyUsageEntity
+import com.myapps.networkmonitor.core.database.HourlyBucketSumRow
 import com.myapps.networkmonitor.core.database.NetworkDatabaseRepository
 import dagger.Module
 import dagger.Provides
@@ -44,28 +44,41 @@ class UsageAnalyticsEngine @Inject constructor(
     private val repository: NetworkDatabaseRepository,
 ) {
     suspend fun buildDailyUsageSeries(
-        networkId: String,
+        networkId: String?,
         daysBack: Int = 30,
-        nowEpochMs: Long = System.currentTimeMillis(),
+        nowEpochSec: Long = Instant.now().epochSecond,
         zoneId: ZoneId = ZoneId.systemDefault(),
     ): List<DailyUsagePoint> = withContext(Dispatchers.IO) {
-        val startMs = nowEpochMs - daysBack.coerceAtLeast(1) * 86_400_000L
-        val rows = repository.db.hourlyUsageDao().getRange(networkId, startMs, nowEpochMs)
+        val startSec = nowEpochSec - daysBack.coerceAtLeast(1) * 86_400L
+        val rows = repository.queryHourlyBuckets(networkId, startSec, nowEpochSec)
         aggregateDaily(rows, zoneId)
     }
 
-    suspend fun exportCsvReport(destFile: File, networkId: String?, startMs: Long, endMs: Long): Int =
-        repository.exportUsageCsv(destFile, networkId, startMs, endMs)
+    suspend fun exportCsvReport(
+        destFile: File,
+        nowEpochSec: Long = Instant.now().epochSecond,
+    ): Boolean = withContext(Dispatchers.IO) {
+        destFile.outputStream().use { out ->
+            repository.exportUsageCsv(out, nowEpochSec)
+        }
+        destFile.exists() && destFile.length() > 0L
+    }
 
-    suspend fun backupSqliteDatabase(destFile: File): Boolean =
-        repository.backupSqlite(destFile)
+    suspend fun backupSqliteDatabase(context: Context, destFile: File): Boolean = withContext(Dispatchers.IO) {
+        destFile.outputStream().use { out ->
+            repository.backupSqlite(context, out)
+        }
+    }
 
     companion object {
-        fun aggregateDaily(rows: List<HourlyUsageEntity>, zoneId: ZoneId = ZoneId.systemDefault()): List<DailyUsagePoint> {
+        fun aggregateDaily(
+            rows: List<HourlyBucketSumRow>,
+            zoneId: ZoneId = ZoneId.systemDefault(),
+        ): List<DailyUsagePoint> {
             val fmt = DateTimeFormatter.ISO_LOCAL_DATE.withZone(zoneId)
             val grouped = linkedMapOf<String, Pair<Long, Long>>()
-            for (r in rows.sortedBy { it.hourEpochMs }) {
-                val day = fmt.format(Instant.ofEpochMilli(r.hourEpochMs))
+            for (r in rows.sortedBy { it.bucketStart }) {
+                val day = fmt.format(Instant.ofEpochSecond(r.bucketStart))
                 val prev = grouped[day] ?: (0L to 0L)
                 grouped[day] = (prev.first + r.bytesIn) to (prev.second + r.bytesOut)
             }
@@ -104,8 +117,8 @@ class DatabasePruneWorker @AssistedInject constructor(
 ) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result = runCatching {
         val retentionDays = inputData.getInt(KEY_RETENTION_DAYS, 90).coerceAtLeast(7)
-        val cutoffMs = System.currentTimeMillis() - retentionDays * 86_400_000L
-        repository.pruneOldData(cutoffMs)
+        val cutoffSec = Instant.now().epochSecond - retentionDays * 86_400L
+        repository.pruneOldData(cutoffSec)
         Result.success()
     }.getOrElse { Result.retry() }
 

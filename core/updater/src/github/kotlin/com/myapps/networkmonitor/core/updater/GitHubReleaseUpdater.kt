@@ -1,6 +1,7 @@
 package com.myapps.networkmonitor.core.updater
 
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
@@ -177,8 +178,8 @@ class GitHubReleaseUpdater @Inject constructor(
                 apkFile.inputStream().use { it.copyTo(out) }
                 session.fsync(out)
             }
-            val callbackIntent = Intent("com.myapps.networkmonitor.INSTALL_STATUS").apply {
-                setPackage(context.packageName)
+            val callbackIntent = Intent(context, InstallStatusReceiver::class.java).apply {
+                action = ACTION_INSTALL_STATUS
             }
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
@@ -194,8 +195,28 @@ class GitHubReleaseUpdater @Inject constructor(
     }
 
     companion object {
+        const val ACTION_INSTALL_STATUS = "com.myapps.networkmonitor.INSTALL_STATUS"
         private const val KEY_ETAG = "etag"
         private const val KEY_MANIFEST_JSON = "manifest_json"
+    }
+}
+
+class InstallStatusReceiver : BroadcastReceiver() {
+    @Suppress("DEPRECATION")
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != GitHubReleaseUpdater.ACTION_INSTALL_STATUS) return
+        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            val confirmIntent: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+                intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+            } else {
+                intent.getParcelableExtra(Intent.EXTRA_INTENT)
+            }
+            if (confirmIntent != null) {
+                confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                runCatching { context.startActivity(confirmIntent) }
+            }
+        }
     }
 }
 

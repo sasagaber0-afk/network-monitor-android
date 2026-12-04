@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">مراقب الشبكة</string>
+    <string name="tab_overview">نظرة عامة</string>
+    <string name="tab_router">الراوتر</string>
+    <string name="tab_vodafone">فودافون</string>
+    <string name="tab_apps">التطبيقات</string>
+    <string name="tab_quality">الجودة</string>
+    <string name="action_analytics">التحليلات</string>
+    <string name="action_settings">الإعدادات</string>
+    <string name="action_back">رجوع</string>
+    <string name="service_channel_live">مؤشر السرعة الحي</string>
+    <string name="service_channel_quota">تنبيهات الباقة</string>
+    <string name="service_channel_guard">تنبيهات حماية فودافون</string>
+    <string name="tile_guard_label">حماية فودافون</string>
+    <string name="widget_title">أنا فودافون والسرعة</string>
+    <string name="vpn_guard_title">جدار الحماية المحلي (VPN)</string>
+    <string name="isp_webview_title">تسجيل دخول أنا فودافون</string>
+</resources>

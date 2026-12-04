@@ -146,7 +146,7 @@ object VodafoneGuardPolicyEngine {
     ): PolicyDecision {
         // Explicit per-app rule check first
         val rule = packageName?.let { rulesByApp[it] }
-        if (rule?.isBlocked == true) {
+        if (rule?.hotspotShieldBlocked == true) {
             return PolicyDecision(false, "app_blocked:$packageName")
         }
         // Host/SNI policy if hostname known (always allow whitelist domains even in KILL_SWITCH)

@@ -1,3 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Network Monitor</string>
+    <string name="tab_overview">Overview</string>
+    <string name="tab_router">Router</string>
+    <string name="tab_vodafone">Vodafone</string>
+    <string name="tab_apps">Apps</string>
+    <string name="tab_quality">Quality</string>
+    <string name="action_analytics">Analytics</string>
+    <string name="action_settings">Settings</string>
+    <string name="action_back">Back</string>
+    <string name="service_channel_live">Live Network Ticker</string>
+    <string name="service_channel_quota">Quota Alerts</string>
+    <string name="service_channel_guard">Vodafone Guard Alerts</string>
+    <string name="tile_guard_label">Vodafone Guard</string>
+    <string name="widget_title">Ana Vodafone &amp; Speed</string>
+    <string name="vpn_guard_title">Local VPN Guard</string>
+    <string name="isp_webview_title">Ana Vodafone Portal Login</string>
 </resources>

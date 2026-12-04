@@ -93,7 +93,7 @@ class CoreVpnTests {
         assertFalse(VodafoneGuardPolicyEngine.evaluateHostPolicy("sub.blocked.org", VodafoneGatewayMode.MONITOR, listOf("blocked.org")).allowed)
 
         val shaper = TokenBucketShaper()
-        val rules = mapOf("com.heavy.app" to AppRuleRecord("com.heavy.app", downloadLimitBps = 20_000L))
+        val rules = mapOf("com.heavy.app" to AppRuleRecord(appId = "com.heavy.app", displayName = "Heavy App", downloadLimitBps = 20_000L))
         // Exceeding burst of max(20k * 1.5 = 30k, 16384) = 30k across packets drops packet 3 at same timestamp
         val d1 = VodafoneGuardPolicyEngine.evaluatePacketPolicy(1001, "com.heavy.app", rules, VodafoneGatewayMode.MONITOR, "cdn.heavy.app", 443, emptyList(), 20_000, shaper, nowNs = 1_000_000L)
         assertTrue(d1.allowed)

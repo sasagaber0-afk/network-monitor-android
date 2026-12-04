@@ -57,13 +57,13 @@ class VpnGuardController @Inject constructor(
 
     fun updateAppRules(rules: List<AppRuleRecord>) {
         rulesByPackage.clear()
-        for (r in rules) rulesByPackage[r.packageName] = r
+        for (r in rules) rulesByPackage[r.appId] = r
         _snapshot.update { cur ->
             cur.copy(
-                blockedPackages = rules.filter { it.isBlocked }.map { it.packageName }.toSet(),
+                blockedPackages = rules.filter { it.hotspotShieldBlocked }.map { it.appId }.toSet(),
                 packageRateLimitsBps = rules.mapNotNull { r ->
                     val lim = listOfNotNull(r.downloadLimitBps, r.uploadLimitBps).filter { it > 0L }.minOrNull()
-                    if (lim != null) r.packageName to lim else null
+                    if (lim != null) r.appId to lim else null
                 }.toMap(),
             )
         }

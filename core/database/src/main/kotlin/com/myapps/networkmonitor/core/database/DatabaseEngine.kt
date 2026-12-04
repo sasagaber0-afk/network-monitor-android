@@ -263,6 +263,19 @@ class NetworkDatabaseRepository(
     suspend fun getAppRules(): List<AppRuleRecord> =
         db.appRuleDao().getAll().map { it.toModel() }
 
+    suspend fun queryHourlyBuckets(
+        networkId: String?,
+        sinceEpochSec: Long,
+        untilEpochSec: Long,
+    ): List<HourlyBucketSumRow> =
+        db.usageHourlyDao().queryBuckets(networkId, sinceEpochSec, untilEpochSec)
+
+    suspend fun pruneOldData(cutoffEpochSec: Long): Int = db.withTransaction {
+        val networkDeleted = db.usageHourlyDao().pruneOlderThan(cutoffEpochSec)
+        val appDeleted = db.appUsageHourlyDao().pruneOlderThan(cutoffEpochSec)
+        networkDeleted + appDeleted
+    }
+
     suspend fun upsertRouterPolicy(record: RouterDevicePolicyRecord) {
         db.routerPolicyDao().upsertPolicy(
             RouterDevicePolicyEntity(

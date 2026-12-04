@@ -33,11 +33,11 @@ style:
     active: false
   LoopWithTooManyJumpStatements:
     maxJumpCount: 2
+  ThrowsCount:
+    max: 6
 
 exceptions:
   TooGenericExceptionCaught:
     active: false
   SwallowedException:
     active: false
-  ThrowsCount:
-    max: 6

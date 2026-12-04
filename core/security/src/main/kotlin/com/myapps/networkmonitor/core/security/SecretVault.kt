@@ -84,6 +84,8 @@ class TinkSecretVault @Inject constructor(
         fun routerPasswordKey(gatewayKey: String): String = "router.hilink.$gatewayKey"
         fun vodafoneAccountSecretKey(accountKey: String): String = "vodafone.secrets.$accountKey"
         fun ispCurlSecretKey(networkId: String): String = "isp.curl.$networkId"
+        fun telegramBotTokenKey(accountKey: String): String = "companion.telegram.$accountKey"
+        fun cloudflareSecretKey(accountKey: String): String = "companion.cloudflare.$accountKey"
     }
 }
 

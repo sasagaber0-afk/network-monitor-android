@@ -1,23 +1,46 @@
 package com.myapps.networkmonitor
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
+import androidx.activity.enableEdgeToEdge
+import androidx.core.content.ContextCompat
+import com.myapps.networkmonitor.service.MonitorRuntimeHub
+import com.myapps.networkmonitor.service.NetworkMonitorService
+import com.myapps.networkmonitor.ui.NetworkMonitorApp
+import com.myapps.networkmonitor.ui.theme.NetworkMonitorTheme
 import dagger.hilt.android.AndroidEntryPoint
+import javax.inject.Inject
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
+    @Inject
+    lateinit var runtimeHub: MonitorRuntimeHub
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        runCatching {
+            val svc = Intent(this, NetworkMonitorService::class.java).apply {
+                action = NetworkMonitorService.ACTION_START
+            }
+            ContextCompat.startForegroundService(this, svc)
+        }
         setContent {
-            MaterialTheme {
-                Surface {
-                    Text("Network Monitor")
-                }
+            NetworkMonitorTheme {
+                NetworkMonitorApp()
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        runtimeHub.isUiForeground = true
+    }
+
+    override fun onStop() {
+        runtimeHub.isUiForeground = false
+        super.onStop()
     }
 }
