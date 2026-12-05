@@ -28,6 +28,7 @@ import com.myapps.networkmonitor.core.security.InMemorySecretVault
 import com.myapps.networkmonitor.core.vpn.VpnGuardController
 import com.myapps.networkmonitor.service.BootCompletedReceiver
 import com.myapps.networkmonitor.service.MonitorRuntimeHub
+import okhttp3.OkHttpClient
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -67,7 +68,7 @@ class NetworkPipelineIntegrationTests {
                     s.totalIn to s.totalOut
                 },
             )
-            val hub = MonitorRuntimeHub(repo, vault, VodafoneCompanionSyncClient(), acc)
+            val hub = MonitorRuntimeHub(repo, vault, VodafoneCompanionSyncClient(OkHttpClient(), vault), acc)
             val analytics = UsageAnalyticsEngine(repo)
 
             val nowMs = System.currentTimeMillis()
