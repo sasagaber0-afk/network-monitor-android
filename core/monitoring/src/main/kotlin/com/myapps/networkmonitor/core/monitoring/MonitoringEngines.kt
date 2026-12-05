@@ -20,16 +20,23 @@ import android.os.Build
 import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
+import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
+import com.myapps.networkmonitor.core.database.AccountingCheckpointEntity
+import com.myapps.networkmonitor.core.model.ConnectionType
 import com.myapps.networkmonitor.core.model.HotspotClassifier
 import com.myapps.networkmonitor.core.model.HotspotEnvironmentSnapshot
+import com.myapps.networkmonitor.core.model.HotspotHostState
 import com.myapps.networkmonitor.core.model.InterfaceCounters
 import com.myapps.networkmonitor.core.model.LiveAppTraffic
+import com.myapps.networkmonitor.core.model.MeasurementQuality
+import com.myapps.networkmonitor.core.model.MeasurementSource
 import com.myapps.networkmonitor.core.model.NetworkDisplayNameResolver
 import com.myapps.networkmonitor.core.model.NetworkFingerprintCalculator
 import com.myapps.networkmonitor.core.model.NetworkIdentity
 import com.myapps.networkmonitor.core.model.NetworkNameAvailabilityReason
+import com.myapps.networkmonitor.core.model.NetworkSnapshot
 import com.myapps.networkmonitor.core.model.NetworkTransportType
 import com.myapps.networkmonitor.core.model.PrivateIpGuard
 import com.myapps.networkmonitor.core.model.SsidSanitizer
@@ -51,10 +58,12 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.math.abs
 
 data class ResolvedRoute(
     val interfaceName: String,
@@ -71,6 +80,21 @@ data class ResolvedRoute(
     val carrierName: String? = null,
     val networkHandle: Long? = null,
     val nameUnavailableReason: NetworkNameAvailabilityReason = NetworkNameAvailabilityReason.NONE,
+    val isRoaming: Boolean = false,
+    val isValidated: Boolean = false,
+    val hasInternet: Boolean = true,
+    val subscriptionKey: String? = null,
+    val hotspotHostState: HotspotHostState = HotspotHostState.UNKNOWN,
+)
+
+data class TrafficMeasurementSample(
+    val tick: TrafficTick,
+    val rawRxBytes: Long,
+    val rawTxBytes: Long,
+    val vpnOverlapRxBytes: Long,
+    val vpnOverlapTxBytes: Long,
+    val measurementSource: MeasurementSource,
+    val measurementQuality: MeasurementQuality,
 )
 
 interface RouteIdentitySource {
@@ -88,27 +112,105 @@ class AndroidTrafficMonitor @Inject constructor() {
         calculator.resetBaseline()
     }
 
-    fun sample(route: ResolvedRoute?): TrafficTick? {
+    fun seedFromCheckpoint(checkpoint: AccountingCheckpointEntity) {
+        if (abs(currentBootIdMs() - checkpoint.bootIdMs) > BOOT_ID_TOLERANCE_MS) {
+            return
+        }
+        calculator.seedBaseline(
+            interfaceName = checkpoint.interfaceName,
+            bytesIn = checkpoint.lastRawRx.coerceAtLeast(0L),
+            bytesOut = checkpoint.lastRawTx.coerceAtLeast(0L),
+            timestampNanos = SystemClock.elapsedRealtimeNanos(),
+            vpnOverlapIn = checkpoint.lastVpnRx.coerceAtLeast(0L),
+            vpnOverlapOut = checkpoint.lastVpnTx.coerceAtLeast(0L),
+        )
+    }
+
+    fun currentBootIdMs(): Long = System.currentTimeMillis() - SystemClock.elapsedRealtime()
+
+    fun sample(route: ResolvedRoute?): TrafficTick? = sampleDetailed(route)?.tick
+
+    fun sampleDetailed(
+        route: ResolvedRoute?,
+        ownVpnRunning: Boolean = false,
+        ownVpnRxBytes: Long = 0L,
+        ownVpnTxBytes: Long = 0L,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): TrafficMeasurementSample? {
         route ?: return null
-        val rx = when (route.transportType) {
-            NetworkTransportType.CELLULAR -> TrafficStats.getMobileRxBytes()
-            else -> TrafficStats.getTotalRxBytes()
-        }
-        val tx = when (route.transportType) {
-            NetworkTransportType.CELLULAR -> TrafficStats.getMobileTxBytes()
-            else -> TrafficStats.getTotalTxBytes()
-        }
+        val isMobile = route.transportType == NetworkTransportType.CELLULAR
+        val rx = if (isMobile) TrafficStats.getMobileRxBytes() else TrafficStats.getTotalRxBytes()
+        val tx = if (isMobile) TrafficStats.getMobileTxBytes() else TrafficStats.getTotalTxBytes()
         if (rx == TrafficStats.UNSUPPORTED.toLong() || tx == TrafficStats.UNSUPPORTED.toLong()) {
             return null
         }
-        return calculator.sample(
-            InterfaceCounters(
+
+        val cleanRx = rx.coerceAtLeast(0L)
+        val cleanTx = tx.coerceAtLeast(0L)
+        // Mobile TrafficStats excludes tun0; Total TrafficStats includes tun0 alongside physical interfaces.
+        val vpnRxOverlap = if (!isMobile && route.isVpnActive && ownVpnRunning) ownVpnRxBytes.coerceAtLeast(0L) else 0L
+        val vpnTxOverlap = if (!isMobile && route.isVpnActive && ownVpnRunning) ownVpnTxBytes.coerceAtLeast(0L) else 0L
+
+        val (source, quality) = when {
+            isMobile -> MeasurementSource.TRAFFIC_STATS_MOBILE to MeasurementQuality.MEASURED
+            route.isVpnActive -> MeasurementSource.TRAFFIC_STATS_TOTAL to MeasurementQuality.ESTIMATED
+            else -> MeasurementSource.TRAFFIC_STATS_TOTAL to MeasurementQuality.MEASURED
+        }
+
+        val tick = calculator.sample(
+            counters = InterfaceCounters(
                 interfaceName = route.interfaceName,
-                bytesIn = rx.coerceAtLeast(0L),
-                bytesOut = tx.coerceAtLeast(0L),
+                bytesIn = cleanRx,
+                bytesOut = cleanTx,
                 timestampNanos = SystemClock.elapsedRealtimeNanos(),
-            )
+            ),
+            nowEpochMs = nowEpochMs,
+            vpnOverlapRxBytes = vpnRxOverlap,
+            vpnOverlapTxBytes = vpnTxOverlap,
         )
+        return TrafficMeasurementSample(
+            tick = tick,
+            rawRxBytes = cleanRx,
+            rawTxBytes = cleanTx,
+            vpnOverlapRxBytes = vpnRxOverlap,
+            vpnOverlapTxBytes = vpnTxOverlap,
+            measurementSource = source,
+            measurementQuality = quality,
+        )
+    }
+
+    companion object {
+        private const val BOOT_ID_TOLERANCE_MS = 15_000L
+
+        /**
+         * Safely recovers gap traffic across short same-boot process restarts when network identity matches,
+         * preventing double-counting and avoiding wrong attribution across unknown downtimes or reboots.
+         */
+        fun computeRecoverableSameBootGap(
+            checkpoint: AccountingCheckpointEntity?,
+            activeNetworkId: String,
+            activeInterfaceName: String,
+            currentBootIdMs: Long,
+            currentRawRx: Long,
+            currentRawTx: Long,
+            currentVpnRx: Long = 0L,
+            currentVpnTx: Long = 0L,
+            nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+            maxGapSeconds: Long = 1_800L,
+        ): Pair<Long, Long>? {
+            checkpoint ?: return null
+            if (checkpoint.networkId != activeNetworkId || checkpoint.interfaceName != activeInterfaceName) return null
+            if (abs(currentBootIdMs - checkpoint.bootIdMs) > BOOT_ID_TOLERANCE_MS) return null
+            val elapsed = nowEpochSec - checkpoint.lastSampleEpoch
+            if (elapsed !in 1..maxGapSeconds) return null
+            if (currentRawRx < checkpoint.lastRawRx || currentRawTx < checkpoint.lastRawTx) return null
+
+            val rawIn = currentRawRx - checkpoint.lastRawRx
+            val rawOut = currentRawTx - checkpoint.lastRawTx
+            val vpnIn = if (currentVpnRx >= checkpoint.lastVpnRx) currentVpnRx - checkpoint.lastVpnRx else 0L
+            val vpnOut = if (currentVpnTx >= checkpoint.lastVpnTx) currentVpnTx - checkpoint.lastVpnTx else 0L
+            return (rawIn - vpnIn).coerceAtLeast(0L) to (rawOut - vpnOut).coerceAtLeast(0L)
+        }
     }
 }
 
@@ -126,11 +228,20 @@ class AndroidRouteResolver @Inject constructor(
         context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
 
     private val wifiInfoByHandle = ConcurrentHashMap<Long, WifiInfo>()
+    private val registeredCallbacks = mutableListOf<ConnectivityManager.NetworkCallback>()
     private val _connectivityVersion = MutableStateFlow(0L)
     override val connectivityVersion: StateFlow<Long> = _connectivityVersion.asStateFlow()
 
     init {
         registerReactiveCallbacks()
+    }
+
+    fun unregisterCallbacks() {
+        val connectivity = cm ?: return
+        for (cb in registeredCallbacks.toList()) {
+            runCatching { connectivity.unregisterNetworkCallback(cb) }
+        }
+        registeredCallbacks.clear()
     }
 
     private fun handleAvailable(network: Network) {
@@ -175,12 +286,18 @@ class AndroidRouteResolver @Inject constructor(
 
     private fun registerReactiveCallbacks() {
         val connectivity = cm ?: return
-        runCatching { connectivity.registerDefaultNetworkCallback(buildNetworkCallback()) }
         runCatching {
-            val wifiReq = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            val cb = buildNetworkCallback()
+            connectivity.registerDefaultNetworkCallback(cb)
+            registeredCallbacks += cb
+        }
+        runCatching {
+            val internetReq = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build()
-            connectivity.registerNetworkCallback(wifiReq, buildNetworkCallback())
+            val cb = buildNetworkCallback()
+            connectivity.registerNetworkCallback(internetReq, cb)
+            registeredCallbacks += cb
         }
     }
 
@@ -225,20 +342,13 @@ class AndroidRouteResolver @Inject constructor(
 
         var targetNetwork: Network = activeNetwork
         var targetCaps: NetworkCapabilities = activeCaps
+        var physicalNetwork: Network? = if (isVpnActive) null else activeNetwork
         if (isVpnActive) {
-            @Suppress("DEPRECATION")
-            val physical = runCatching { connectivity.allNetworks }.getOrNull()?.firstOrNull { net ->
-                val c = runCatching { connectivity.getNetworkCapabilities(net) }.getOrNull() ?: return@firstOrNull false
-                !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                    c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                    (c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                        c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
-                        c.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
-                        c.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH))
-            }
+            val physical = selectBestPhysicalNetwork(connectivity)
             if (physical != null) {
                 targetNetwork = physical
                 targetCaps = runCatching { connectivity.getNetworkCapabilities(physical) }.getOrNull() ?: activeCaps
+                physicalNetwork = physical
             }
         }
 
@@ -261,26 +371,19 @@ class AndroidRouteResolver @Inject constructor(
             route.isDefaultRoute && route.gateway is Inet4Address
         }?.gateway?.hostAddress ?: linkProps.routes.firstOrNull { it.gateway is Inet4Address }?.gateway?.hostAddress
 
-        val transport = when {
-            targetCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> NetworkTransportType.WIFI
-            targetCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> NetworkTransportType.CELLULAR
-            targetCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> NetworkTransportType.ETHERNET
-            targetCaps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) -> NetworkTransportType.BLUETOOTH_PAN
-            Build.VERSION.SDK_INT >= 31 && targetCaps.hasTransport(NetworkCapabilities.TRANSPORT_USB) ->
-                NetworkTransportType.USB_TETHERED
-            else -> NetworkTransportType.OTHER
-        }
-
+        val transport = mapTransportType(targetCaps)
         val handle = runCatching { targetNetwork.networkHandle }.getOrNull()
         val (ssid, bssid, reason) = readWifiMetadata(handle, targetCaps, transport)
-        val carrierName = if (transport == NetworkTransportType.CELLULAR) {
-            readCarrierName()
-        } else {
-            null
-        }
+        val carrierName = if (transport == NetworkTransportType.CELLULAR) readCarrierName() else null
+        val subKey = if (transport == NetworkTransportType.CELLULAR) readSubscriptionKey() else null
+        val isValidated = targetCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        val hasInternet = targetCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         val isMetered = !targetCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
         val isConstrained = !targetCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED) &&
             isMetered && transport == NetworkTransportType.CELLULAR
+        val isRoaming = !targetCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING) ||
+            (transport == NetworkTransportType.CELLULAR && (runCatching { telephonyManager?.isNetworkRoaming }.getOrNull() ?: false))
+        val hotspotHostState = detectHotspotHostState()
 
         return ResolvedRoute(
             interfaceName = ifaceName,
@@ -293,11 +396,96 @@ class AndroidRouteResolver @Inject constructor(
             transportType = transport,
             ssid = ssid,
             bssid = bssid,
-            physicalNetwork = targetNetwork,
+            physicalNetwork = physicalNetwork,
             carrierName = carrierName,
             networkHandle = handle,
             nameUnavailableReason = reason,
+            isRoaming = isRoaming,
+            isValidated = isValidated,
+            hasInternet = hasInternet,
+            subscriptionKey = subKey,
+            hotspotHostState = hotspotHostState,
         )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun selectBestPhysicalNetwork(connectivity: ConnectivityManager): Network? {
+        val candidates = runCatching { connectivity.allNetworks }.getOrNull()?.toList().orEmpty()
+        return candidates
+            .asSequence()
+            .mapNotNull { net ->
+                val c = runCatching { connectivity.getNetworkCapabilities(net) }.getOrNull()
+                if (c == null || c.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+                    !c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                ) {
+                    null
+                } else {
+                    val transportPriority = when {
+                        c.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 50
+                        c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 40
+                        Build.VERSION.SDK_INT >= 31 && c.hasTransport(NetworkCapabilities.TRANSPORT_USB) -> 30
+                        c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 20
+                        c.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) -> 10
+                        else -> -1
+                    }
+                    if (transportPriority < 0) {
+                        null
+                    } else {
+                        val validatedBonus = if (c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 100 else 0
+                        net to (validatedBonus + transportPriority)
+                    }
+                }
+            }
+            .maxByOrNull { it.second }
+            ?.first
+    }
+
+    private fun mapTransportType(caps: NetworkCapabilities): NetworkTransportType = when {
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> NetworkTransportType.WIFI
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> NetworkTransportType.CELLULAR
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> NetworkTransportType.ETHERNET
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) -> NetworkTransportType.BLUETOOTH_PAN
+        Build.VERSION.SDK_INT >= 31 && caps.hasTransport(NetworkCapabilities.TRANSPORT_USB) ->
+            NetworkTransportType.USB_TETHERED
+        else -> NetworkTransportType.OTHER
+    }
+
+    private fun readSubscriptionKey(): String? = runCatching {
+        val subId = SubscriptionManager.getDefaultDataSubscriptionId()
+        val opCode = telephonyManager?.simOperator?.takeIf { it.isNotBlank() }
+        when {
+            subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID && opCode != null -> "sub${subId}_$opCode"
+            subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID -> "sub$subId"
+            else -> opCode
+        }
+    }.getOrNull()
+
+    private fun detectHotspotHostState(): HotspotHostState {
+        val apState = runCatching {
+            val wm = wifiManager ?: return@runCatching null
+            val m = wm.javaClass.getMethod("getWifiApState")
+            (m.invoke(wm) as? Int)
+        }.getOrNull()
+        if (apState != null) {
+            return if (apState == WIFI_AP_STATE_ENABLED || apState == WIFI_AP_STATE_ENABLING) {
+                HotspotHostState.ACTIVE
+            } else {
+                HotspotHostState.INACTIVE
+            }
+        }
+        val ifaceHotspot = runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            ifaces.any { nif ->
+                nif.isUp && !nif.isLoopback &&
+                    (nif.name.startsWith("ap") || nif.name.startsWith("swlan") || nif.name.startsWith("rndis"))
+            }
+        }.getOrDefault(false)
+        return if (ifaceHotspot) HotspotHostState.ACTIVE else HotspotHostState.UNKNOWN
+    }
+
+    private companion object {
+        const val WIFI_AP_STATE_ENABLING = 12
+        const val WIFI_AP_STATE_ENABLED = 13
     }
 
     private fun readCarrierName(): String? {
@@ -370,18 +558,31 @@ class AndroidNetworkIdentifier constructor(
     private val _currentIdentity = MutableStateFlow<NetworkIdentity?>(null)
     val currentIdentity: StateFlow<NetworkIdentity?> = _currentIdentity.asStateFlow()
 
+    private val _currentSnapshot = MutableStateFlow(disconnectedSnapshot())
+    val currentSnapshot: StateFlow<NetworkSnapshot> = _currentSnapshot.asStateFlow()
+
     fun refreshFromSystem(
         userOverrideHotspot: Boolean? = null,
         userFriendlyName: String? = null,
-    ): NetworkIdentity? = identifyCurrentNetwork(userOverrideHotspot, userFriendlyName)
+        measurementSource: MeasurementSource = MeasurementSource.UNAVAILABLE,
+        measurementQuality: MeasurementQuality = MeasurementQuality.UNAVAILABLE,
+    ): NetworkIdentity? = identifyCurrentNetwork(
+        userOverrideHotspot = userOverrideHotspot,
+        userFriendlyName = userFriendlyName,
+        measurementSource = measurementSource,
+        measurementQuality = measurementQuality,
+    )
 
     fun identifyCurrentNetwork(
         userOverrideHotspot: Boolean? = null,
         userFriendlyName: String? = null,
+        measurementSource: MeasurementSource = MeasurementSource.UNAVAILABLE,
+        measurementQuality: MeasurementQuality = MeasurementQuality.UNAVAILABLE,
     ): NetworkIdentity? {
         val route = routeSource.resolveCurrentRoute()
         if (route == null) {
             _currentIdentity.value = null
+            _currentSnapshot.value = disconnectedSnapshot()
             return null
         }
 
@@ -390,11 +591,17 @@ class AndroidNetworkIdentifier constructor(
         } else {
             null
         }
+        val cleanCarrier = SsidSanitizer.sanitizeCarrierName(route.carrierName)
 
-        val fingerprint = NetworkFingerprintCalculator.computeFingerprint(
-            gatewayMacOrBssid = route.bssid ?: route.gatewayIp,
+        val layered = NetworkFingerprintCalculator.computeLayeredIdentity(
+            transportType = route.transportType,
+            bssidOrGatewayMac = route.bssid,
+            ssid = sanitizedSsid,
+            carrierName = cleanCarrier,
+            subscriptionKey = route.subscriptionKey,
+            gatewayIp = route.gatewayIp,
             subnetCidr = route.subnetCidr,
-            interfaceOrTransportKey = "${route.transportType.wireValue}:${route.interfaceName}",
+            interfaceName = route.interfaceName,
         )
 
         val classification = classifier.classify(
@@ -413,15 +620,28 @@ class AndroidNetworkIdentifier constructor(
             )
         )
 
+        val connectionType = when {
+            route.isVpnActive && route.physicalNetwork == null && route.transportType == NetworkTransportType.OTHER ->
+                ConnectionType.VPN_ONLY
+            route.hotspotHostState == HotspotHostState.ACTIVE && route.transportType == NetworkTransportType.OTHER ->
+                ConnectionType.HOTSPOT_HOST
+            else -> ConnectionType.fromTransport(
+                transportType = classification.transportType,
+                isHotspotClient = classification.isHotspot,
+                isHotspotHost = false,
+                hasNetwork = true,
+            )
+        }
+
         val baseIdentity = NetworkIdentity(
-            fingerprintId = fingerprint,
+            fingerprintId = layered.fingerprintId,
             gatewayMac = route.bssid,
             gatewayIp = route.gatewayIp,
             subnetCidr = route.subnetCidr,
             interfaceName = route.interfaceName,
             transportType = classification.transportType,
             ssid = sanitizedSsid,
-            carrierName = SsidSanitizer.sanitizeCarrierName(route.carrierName),
+            carrierName = cleanCarrier,
             isHotspot = classification.isHotspot,
             confidence = classification.confidence,
             score = classification.score,
@@ -429,11 +649,37 @@ class AndroidNetworkIdentifier constructor(
             userFriendlyName = userFriendlyName,
             userOverrideHotspot = userOverrideHotspot,
             nameUnavailableReason = route.nameUnavailableReason,
+            connectionType = connectionType,
+            isVpnActive = route.isVpnActive,
+            isMetered = route.isMetered,
+            isRoaming = route.isRoaming,
+            isValidated = route.isValidated,
+            hotspotHostState = route.hotspotHostState,
+            identitySource = layered.identitySource,
+            identityConfidence = layered.identityConfidence,
+            measurementSource = measurementSource,
+            measurementQuality = measurementQuality,
         )
         val resolved = baseIdentity.copy(displayName = NetworkDisplayNameResolver.resolve(baseIdentity))
         _currentIdentity.value = resolved
+        _currentSnapshot.value = resolved.toSnapshot(
+            localIp = route.localIp,
+            networkHandle = route.networkHandle,
+            hasInternet = route.hasInternet,
+        )
         return resolved
     }
+
+    private fun disconnectedSnapshot(): NetworkSnapshot = NetworkSnapshot(
+        stableIdentityId = null,
+        displayName = "Disconnected",
+        connectionType = ConnectionType.DISCONNECTED,
+        underlyingTransport = null,
+        hasInternet = false,
+        nameUnavailableReason = NetworkNameAvailabilityReason.UNAVAILABLE,
+        measurementSource = MeasurementSource.UNAVAILABLE,
+        measurementQuality = MeasurementQuality.UNAVAILABLE,
+    )
 }
 
 @Singleton

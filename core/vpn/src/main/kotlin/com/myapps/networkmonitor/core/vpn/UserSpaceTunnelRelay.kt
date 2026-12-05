@@ -64,6 +64,10 @@ object TunnelRuntimeStats {
     }
 
     fun endSession() {
+        dlPayload.set(0L)
+        ulPayload.set(0L)
+        quicDrops.set(0L)
+        retransmits.set(0L)
         dlBps = 0L
         ulBps = 0L
         tcpOpen = 0
@@ -364,6 +368,7 @@ private class TcpFlowState(
     var closeAt = 0L
     val upQueue = LinkedBlockingQueue<ByteArray>()
     @Volatile var appLimit: AppTunnelLimit? = null
+    @Volatile var ownerUid: Int = -1
 }
 
 private class UdpFlowState(
@@ -375,6 +380,7 @@ private class UdpFlowState(
     val sock: DatagramSocket,
     @Volatile var appLimit: AppTunnelLimit?,
     @Volatile var ownerKnown: Boolean,
+    @Volatile var ownerUid: Int = -1,
 ) {
     var ownerTries = 0
     @Volatile var lastActive = System.currentTimeMillis()
@@ -390,6 +396,7 @@ class UserSpaceTunnelRelay(
     private val policyProvider: () -> Pair<VodafoneGatewayMode, List<String>>,
     private val onStatsPublished: (TunnelStatsSnapshot) -> Unit,
     private val onDomainTraffic: (domain: String, bytes: Long, blocked: Boolean) -> Unit,
+    private val onUidTraffic: (uid: Int, rxBytes: Long, txBytes: Long) -> Unit = { _, _, _ -> },
 ) {
     @Volatile private var running = true
     @Volatile private var downGlobal: BandwidthBucket? = initialGlobalRateBps?.takeIf { it > 0L }?.let { BandwidthBucket(it) }
@@ -490,13 +497,14 @@ class UserSpaceTunnelRelay(
         }
     }
 
-    private class OwnerResolution(val limit: AppTunnelLimit?, val known: Boolean)
+    private class OwnerResolution(val limit: AppTunnelLimit?, val known: Boolean, val uid: Int = -1)
 
     private fun resolveOwnerLimit(proto: Int, aIp: Int, aPort: Int, dIp: Int, dPort: Int, tries: Int): OwnerResolution {
         val limits = uidLimitProvider()
-        if (limits.isEmpty()) return OwnerResolution(null, true)
-        val connMgr = cm ?: return OwnerResolution(fallbackStrictest(limits), false)
-        if (Build.VERSION.SDK_INT < 29) return OwnerResolution(fallbackStrictest(limits), false)
+        val connMgr = cm ?: return OwnerResolution(if (limits.isEmpty()) null else fallbackStrictest(limits), limits.isEmpty(), -1)
+        if (Build.VERSION.SDK_INT < 29) {
+            return OwnerResolution(if (limits.isEmpty()) null else fallbackStrictest(limits), limits.isEmpty(), -1)
+        }
 
         var uid = -1
         for (i in 0 until tries) {
@@ -505,8 +513,8 @@ class UserSpaceTunnelRelay(
             sleepQuietly(15)
         }
         val own = limits[uid]
-        if (own != null) return OwnerResolution(own, true)
-        return OwnerResolution(fallbackStrictest(limits), uid >= 0)
+        if (own != null) return OwnerResolution(own, true, uid)
+        return OwnerResolution(if (limits.isEmpty()) null else fallbackStrictest(limits), uid >= 0, uid)
     }
 
     private fun fallbackStrictest(limits: Map<Int, AppTunnelLimit>): AppTunnelLimit? =
@@ -700,6 +708,7 @@ class UserSpaceTunnelRelay(
 
     private fun connectTcp(c: TcpFlowState) {
         val owner = resolveOwnerLimit(6, c.appIp, c.appPort, c.dstIp, c.dstPort, 4)
+        c.ownerUid = owner.uid
         val lim = owner.limit
         if (lim?.blockAll == true) {
             if (c.state == 0) {
@@ -752,9 +761,11 @@ class UserSpaceTunnelRelay(
         if (!owner.known) {
             exec {
                 sleepQuietly(300)
-                val rechecked = resolveOwnerLimit(6, c.appIp, c.appPort, c.dstIp, c.dstPort, 1).limit
-                if (rechecked != null && c.state == 1) {
-                    if (rechecked.blockAll) closeTcp(c, sendRst = true) else c.appLimit = rechecked
+                val rechecked = resolveOwnerLimit(6, c.appIp, c.appPort, c.dstIp, c.dstPort, 1)
+                if (rechecked.uid >= 0) c.ownerUid = rechecked.uid
+                val nextLimit = rechecked.limit
+                if (nextLimit != null && c.state == 1) {
+                    if (nextLimit.blockAll) closeTcp(c, sendRst = true) else c.appLimit = nextLimit
                 }
             }
         }
@@ -773,6 +784,7 @@ class UserSpaceTunnelRelay(
                 dualThrottle(c.appLimit?.up, upGlobal, d.size)
                 out.write(d)
                 TunnelRuntimeStats.ulPayload.addAndGet(d.size.toLong())
+                if (c.ownerUid >= 0) onUidTraffic(c.ownerUid, 0L, d.size.toLong())
                 c.lock.withLock {
                     c.upBytes -= d.size
                     if (c.lastAdv < 16384) sendAck(c)
@@ -821,6 +833,7 @@ class UserSpaceTunnelRelay(
             if (!ready) return
             dualThrottle(c.appLimit?.down, downGlobal, len)
             TunnelRuntimeStats.dlPayload.addAndGet(len.toLong())
+            if (c.ownerUid >= 0) onUidTraffic(c.ownerUid, len.toLong(), 0L)
             c.lock.withLock {
                 if (c.state != 1) return
                 val data = buf.copyOfRange(off, off + len)
@@ -885,10 +898,12 @@ class UserSpaceTunnelRelay(
             if (udpFlows.size >= maxAllowed) return
             var lim: AppTunnelLimit? = null
             var known = true
+            var resolvedUid = -1
             if (dp != 53) {
                 val r = resolveOwnerLimit(17, src, sp, dst, dp, 2)
                 lim = r.limit
                 known = r.known
+                resolvedUid = r.uid
                 if (lim?.blockAll == true || !tryDualUdp(lim?.up, upGlobal, pl)) return
             }
             val s = DatagramSocket()
@@ -901,7 +916,7 @@ class UserSpaceTunnelRelay(
                 runCatching { s.close() }
                 return
             }
-            val nf = UdpFlowState(key, src, sp, dst, dp, s, lim, known)
+            val nf = UdpFlowState(key, src, sp, dst, dp, s, lim, known, resolvedUid)
             udpFlows[key] = nf
             exec { udpReadLoop(nf) }
             flow = nf
@@ -910,6 +925,7 @@ class UserSpaceTunnelRelay(
                 flow.ownerTries++
                 val r = resolveOwnerLimit(17, src, sp, dst, dp, 1)
                 if (r.known) flow.ownerKnown = true
+                if (r.uid >= 0) flow.ownerUid = r.uid
                 val newLim = r.limit
                 if (newLim != null) {
                     if (newLim.blockAll) {
@@ -926,6 +942,7 @@ class UserSpaceTunnelRelay(
         runCatching {
             flow.sock.send(DatagramPacket(b, po, pl))
             TunnelRuntimeStats.ulPayload.addAndGet(pl.toLong())
+            if (flow.ownerUid >= 0) onUidTraffic(flow.ownerUid, 0L, pl.toLong())
         }.onFailure {
             closeUdp(key, flow)
         }
@@ -966,9 +983,11 @@ class UserSpaceTunnelRelay(
                         buf[2] = (buf[2].toInt() or 0x02).toByte()
                         writeTunPacket(Ipv4PacketCodec.udp(f.dstIp, f.appIp, f.dstPort, f.appPort, buf, 0, cut))
                         TunnelRuntimeStats.dlPayload.addAndGet(cut.toLong())
+                        if (f.ownerUid >= 0) onUidTraffic(f.ownerUid, cut.toLong(), 0L)
                     } else if (len <= 1472 && (f.dstPort == 53 || tryDualUdp(f.appLimit?.down, downGlobal, len))) {
                         writeTunPacket(Ipv4PacketCodec.udp(f.dstIp, f.appIp, f.dstPort, f.appPort, buf, 0, len))
                         TunnelRuntimeStats.dlPayload.addAndGet(len.toLong())
+                        if (f.ownerUid >= 0) onUidTraffic(f.ownerUid, len.toLong(), 0L)
                     }
                 } catch (_: SocketTimeoutException) {
                     if (System.currentTimeMillis() - f.lastActive >= f.idleTimeoutMs) break

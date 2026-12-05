@@ -140,10 +140,22 @@ data class HourlyUsageDelta(
     val bucketStartEpochSec: Long,
     val bytesIn: Long,
     val bytesOut: Long,
+    val connectionType: String = "unknown",
+    val measurementSource: String = "unavailable",
+    val measurementQuality: String = "unavailable",
 )
 
-private data class BucketKey(val networkId: String, val bucketStartEpochSec: Long)
-private data class MutableDelta(var bytesIn: Long = 0L, var bytesOut: Long = 0L)
+private data class BucketKey(
+    val networkId: String,
+    val bucketStartEpochSec: Long,
+    val connectionType: String,
+)
+private data class MutableDelta(
+    var bytesIn: Long = 0L,
+    var bytesOut: Long = 0L,
+    var measurementSource: String = "unavailable",
+    var measurementQuality: String = "unavailable",
+)
 
 /**
  * In-RAM hourly usage buffer matching UsageAccumulator.swift:
@@ -193,11 +205,25 @@ class UsageAccumulator(
     }
 
     suspend fun setActiveNetwork(network: NetworkIdentity?) {
-        val (sameNetwork, handoverFlushNeeded) = mutex.withLock {
-            val same = activeNetwork?.fingerprintId == network?.fingerprintId
-            same to (!same && (uncommittedIn + uncommittedOut) > 0L)
+        val (sameNetwork, attrChanged, handoverFlushNeeded) = mutex.withLock {
+            val prev = activeNetwork
+            val same = prev?.fingerprintId == network?.fingerprintId
+            val attrsDiffer = prev?.connectionType != network?.connectionType ||
+                prev?.measurementSource != network?.measurementSource ||
+                prev?.measurementQuality != network?.measurementQuality ||
+                prev?.isHotspot != network?.isHotspot ||
+                prev?.userFriendlyName != network?.userFriendlyName
+            if (same) {
+                activeNetwork = network
+            }
+            Triple(same, same && attrsDiffer, !same && (uncommittedIn + uncommittedOut) > 0L)
         }
-        if (sameNetwork) return
+        if (sameNetwork) {
+            if (attrChanged && network != null) {
+                runCatching { onEnsureNetwork(network) }
+            }
+            return
+        }
         if (handoverFlushNeeded) {
             runCatching { flush(FlushTrigger.NETWORK_HANDOVER) }
         }
@@ -212,16 +238,34 @@ class UsageAccumulator(
         }
     }
 
+    suspend fun discardNetwork(networkId: String) = mutex.withLock {
+        val keys = buffer.keys.filter { it.networkId == networkId }
+        for (k in keys) {
+            val removed = buffer.remove(k)
+            if (removed != null) {
+                uncommittedIn = (uncommittedIn - removed.bytesIn).coerceAtLeast(0L)
+                uncommittedOut = (uncommittedOut - removed.bytesOut).coerceAtLeast(0L)
+            }
+        }
+        if (activeNetwork?.fingerprintId == networkId) {
+            activeNetwork = null
+            activeLifetimeIn = 0L
+            activeLifetimeOut = 0L
+        }
+    }
+
     suspend fun record(tick: TrafficTick) {
         if (tick.bytesInDelta <= 0L && tick.bytesOutDelta <= 0L) return
         val hitThreshold = mutex.withLock {
             val net = activeNetwork ?: return@withLock false
             val epochSec = tick.timestampEpochMs / 1000L
             val bucketStart = (epochSec / 3600L) * 3600L
-            val key = BucketKey(net.fingerprintId, bucketStart)
+            val key = BucketKey(net.fingerprintId, bucketStart, net.connectionType.wireValue)
             val delta = buffer.getOrPut(key) { MutableDelta() }
             delta.bytesIn += tick.bytesInDelta
             delta.bytesOut += tick.bytesOutDelta
+            delta.measurementSource = net.measurementSource.wireValue
+            delta.measurementQuality = net.measurementQuality.wireValue
             uncommittedIn += tick.bytesInDelta
             uncommittedOut += tick.bytesOutDelta
             activeLifetimeIn += tick.bytesInDelta
@@ -233,17 +277,44 @@ class UsageAccumulator(
         }
     }
 
-    suspend fun uncommittedTotalFor(networkId: String, sinceEpochSec: Long = 0L): Pair<Long, Long> = mutex.withLock {
+    suspend fun uncommittedTotalFor(
+        networkId: String,
+        sinceEpochSec: Long = 0L,
+        untilEpochSec: Long = Long.MAX_VALUE,
+    ): Pair<Long, Long> = mutex.withLock {
         val sinceBucket = (sinceEpochSec / 3600L) * 3600L
         var sumIn = 0L
         var sumOut = 0L
         for ((k, v) in buffer) {
-            if (k.networkId == networkId && k.bucketStartEpochSec >= sinceBucket) {
+            if (k.networkId == networkId && k.bucketStartEpochSec >= sinceBucket && k.bucketStartEpochSec <= untilEpochSec) {
                 sumIn += v.bytesIn
                 sumOut += v.bytesOut
             }
         }
         sumIn to sumOut
+    }
+
+    suspend fun uncommittedAllTotals(): Map<String, Pair<Long, Long>> = mutex.withLock {
+        val map = linkedMapOf<String, Pair<Long, Long>>()
+        for ((k, v) in buffer) {
+            val prev = map[k.networkId] ?: (0L to 0L)
+            map[k.networkId] = (prev.first + v.bytesIn) to (prev.second + v.bytesOut)
+        }
+        map
+    }
+
+    suspend fun uncommittedSnapshot(): List<HourlyUsageDelta> = mutex.withLock {
+        buffer.entries.map { (k, v) ->
+            HourlyUsageDelta(
+                networkId = k.networkId,
+                bucketStartEpochSec = k.bucketStartEpochSec,
+                bytesIn = v.bytesIn,
+                bytesOut = v.bytesOut,
+                connectionType = k.connectionType,
+                measurementSource = v.measurementSource,
+                measurementQuality = v.measurementQuality,
+            )
+        }
     }
 
     suspend fun activeLifetimeTotals(): Pair<Long, Long> = mutex.withLock {
@@ -254,7 +325,15 @@ class UsageAccumulator(
         val snapshot = mutex.withLock {
             if (buffer.isEmpty()) return@withLock emptyList()
             buffer.entries.map { (k, v) ->
-                HourlyUsageDelta(k.networkId, k.bucketStartEpochSec, v.bytesIn, v.bytesOut)
+                HourlyUsageDelta(
+                    networkId = k.networkId,
+                    bucketStartEpochSec = k.bucketStartEpochSec,
+                    bytesIn = v.bytesIn,
+                    bytesOut = v.bytesOut,
+                    connectionType = k.connectionType,
+                    measurementSource = v.measurementSource,
+                    measurementQuality = v.measurementQuality,
+                )
             }
         }
         if (snapshot.isEmpty()) return@withLock
@@ -263,7 +342,7 @@ class UsageAccumulator(
 
         mutex.withLock {
             for (item in snapshot) {
-                val key = BucketKey(item.networkId, item.bucketStartEpochSec)
+                val key = BucketKey(item.networkId, item.bucketStartEpochSec, item.connectionType)
                 val live = buffer[key] ?: continue
                 live.bytesIn = (live.bytesIn - item.bytesIn).coerceAtLeast(0L)
                 live.bytesOut = (live.bytesOut - item.bytesOut).coerceAtLeast(0L)

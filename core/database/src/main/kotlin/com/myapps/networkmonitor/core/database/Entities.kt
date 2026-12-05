@@ -8,7 +8,10 @@ import androidx.room.PrimaryKey
 
 @Entity(
     tableName = "networks",
-    indices = [Index(value = ["is_hotspot"], name = "idx_networks_hotspot")],
+    indices = [
+        Index(value = ["is_hotspot"], name = "idx_networks_hotspot"),
+        Index(value = ["transport_type"], name = "idx_networks_transport"),
+    ],
 )
 data class NetworkEntity(
     @PrimaryKey val id: String,
@@ -29,6 +32,16 @@ data class NetworkEntity(
     @ColumnInfo(name = "total_bytes_out") val totalBytesOut: Long = 0L,
     @ColumnInfo(name = "first_seen") val firstSeen: Long,
     @ColumnInfo(name = "last_seen") val lastSeen: Long,
+    @ColumnInfo(name = "carrier_name") val carrierName: String? = null,
+    @ColumnInfo(name = "identity_source", defaultValue = "unavailable") val identitySource: String = "unavailable",
+    @ColumnInfo(name = "identity_confidence", defaultValue = "low") val identityConfidence: String = "low",
+    @ColumnInfo(name = "daily_quota_bytes") val dailyQuotaBytes: Long? = null,
+    @ColumnInfo(name = "quota_enabled", defaultValue = "1") val quotaEnabled: Boolean = true,
+    @ColumnInfo(name = "quota_period", defaultValue = "monthly") val quotaPeriod: String = "monthly",
+    @ColumnInfo(name = "quota_unit", defaultValue = "GB") val quotaUnit: String = "GB",
+    @ColumnInfo(name = "warning_thresholds_csv", defaultValue = "50,80,90,100") val warningThresholdsCsv: String = "50,80,90,100",
+    @ColumnInfo(name = "is_roaming", defaultValue = "0") val isRoaming: Boolean = false,
+    @ColumnInfo(name = "last_display_name") val lastDisplayName: String? = null,
 )
 
 @Entity(
@@ -52,6 +65,99 @@ data class UsageHourlyEntity(
     @ColumnInfo(name = "bucket_start") val bucketStart: Long,
     @ColumnInfo(name = "bytes_in") val bytesIn: Long = 0L,
     @ColumnInfo(name = "bytes_out") val bytesOut: Long = 0L,
+    @ColumnInfo(name = "connection_type", defaultValue = "unknown") val connectionType: String = "unknown",
+    @ColumnInfo(name = "measurement_source", defaultValue = "unavailable") val measurementSource: String = "unavailable",
+    @ColumnInfo(name = "measurement_quality", defaultValue = "unavailable") val measurementQuality: String = "unavailable",
+)
+
+@Entity(
+    tableName = "network_usage_daily",
+    foreignKeys = [
+        ForeignKey(
+            entity = NetworkEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["network_id"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [
+        Index(value = ["network_id", "day_key", "connection_type"], unique = true, name = "idx_daily_net_day_conn"),
+        Index(value = ["day_start_epoch"], name = "idx_daily_epoch"),
+        Index(value = ["connection_type"], name = "idx_daily_conn_type"),
+    ],
+)
+data class NetworkUsageDailyEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    @ColumnInfo(name = "network_id") val networkId: String,
+    @ColumnInfo(name = "day_key") val dayKey: String,
+    @ColumnInfo(name = "day_start_epoch") val dayStartEpoch: Long,
+    @ColumnInfo(name = "connection_type", defaultValue = "unknown") val connectionType: String = "unknown",
+    @ColumnInfo(name = "bytes_in") val bytesIn: Long = 0L,
+    @ColumnInfo(name = "bytes_out") val bytesOut: Long = 0L,
+    @ColumnInfo(name = "measurement_source", defaultValue = "unavailable") val measurementSource: String = "unavailable",
+    @ColumnInfo(name = "measurement_quality", defaultValue = "unavailable") val measurementQuality: String = "unavailable",
+)
+
+@Entity(tableName = "accounting_checkpoints")
+data class AccountingCheckpointEntity(
+    @PrimaryKey @ColumnInfo(name = "scope_key") val scopeKey: String,
+    @ColumnInfo(name = "network_id") val networkId: String? = null,
+    @ColumnInfo(name = "connection_type") val connectionType: String = "unknown",
+    @ColumnInfo(name = "interface_name") val interfaceName: String = "",
+    @ColumnInfo(name = "boot_id_ms") val bootIdMs: Long = 0L,
+    @ColumnInfo(name = "last_raw_rx") val lastRawRx: Long = 0L,
+    @ColumnInfo(name = "last_raw_tx") val lastRawTx: Long = 0L,
+    @ColumnInfo(name = "last_vpn_rx") val lastVpnRx: Long = 0L,
+    @ColumnInfo(name = "last_vpn_tx") val lastVpnTx: Long = 0L,
+    @ColumnInfo(name = "measurement_source") val measurementSource: String = "unavailable",
+    @ColumnInfo(name = "last_sample_epoch") val lastSampleEpoch: Long = 0L,
+    @ColumnInfo(name = "updated_at") val updatedAt: Long = 0L,
+)
+
+@Entity(
+    tableName = "quota_alert_states",
+    primaryKeys = ["network_id", "period_key", "threshold_pct"],
+    foreignKeys = [
+        ForeignKey(
+            entity = NetworkEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["network_id"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+)
+data class QuotaAlertStateEntity(
+    @ColumnInfo(name = "network_id") val networkId: String,
+    @ColumnInfo(name = "period_key") val periodKey: String,
+    @ColumnInfo(name = "threshold_pct") val thresholdPct: Int,
+    @ColumnInfo(name = "triggered_at") val triggeredAt: Long,
+)
+
+@Entity(
+    tableName = "network_metadata_history",
+    foreignKeys = [
+        ForeignKey(
+            entity = NetworkEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["network_id"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [
+        Index(value = ["network_id", "observed_at"], name = "idx_net_meta_history_net"),
+    ],
+)
+data class NetworkMetadataHistoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    @ColumnInfo(name = "network_id") val networkId: String,
+    @ColumnInfo(name = "observed_at") val observedAt: Long,
+    @ColumnInfo(name = "display_name") val displayName: String,
+    val ssid: String? = null,
+    val bssid: String? = null,
+    @ColumnInfo(name = "gateway_ip") val gatewayIp: String? = null,
+    @ColumnInfo(name = "subnet_cidr") val subnetCidr: String? = null,
+    @ColumnInfo(name = "carrier_name") val carrierName: String? = null,
+    @ColumnInfo(name = "connection_type") val connectionType: String,
 )
 
 @Entity(tableName = "app_rules")

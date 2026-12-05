@@ -33,4 +33,38 @@
     <string name="appearance_amoled">AMOLED Pure Black (Dark Mode)</string>
     <string name="title_user_guide">User Guide</string>
     <string name="action_user_guide">User Guide</string>
+
+    <!-- v1.1.0 Network Intelligence, Accounting, Analytics & Generic Router -->
+    <string name="overview_active_network_title">Active Network &amp; Quota</string>
+    <string name="overview_disconnected">Disconnected</string>
+    <string name="overview_vpn_overlay_badge">VPN Active</string>
+    <string name="overview_roaming_badge">Roaming</string>
+    <string name="overview_validated_badge">Validated</string>
+    <string name="overview_metered_badge">Metered</string>
+    <string name="overview_hotspot_host_notice">Device Hotspot Active: Android restricts per-client hotspot host stats to best-effort aggregate telemetry.</string>
+    <string name="overview_network_quota_title">Network Quota (Device Measured)</string>
+    <string name="overview_quota_remaining">Remaining</string>
+    <string name="overview_quota_used">Measured Used</string>
+    <string name="overview_quota_not_set">No network quota configured</string>
+    <string name="quality_measured">Measured</string>
+    <string name="quality_estimated">Estimated</string>
+    <string name="quality_permission_restricted">Restricted</string>
+    <string name="quality_unsupported">Unsupported</string>
+    <string name="quality_unavailable">Unavailable</string>
+
+    <string name="analytics_all_networks">All Networks</string>
+    <string name="analytics_all_types">All Types</string>
+    <string name="analytics_period_summary">Period Usage Summary</string>
+    <string name="analytics_top_networks">Usage by Network</string>
+    <string name="analytics_no_data">No recorded usage in this range yet.</string>
+    <string name="analytics_network_quota_config">Network Quota Profile</string>
+    <string name="analytics_quota_enabled">Enable Quota Alerts</string>
+    <string name="analytics_quota_period_daily">Daily</string>
+    <string name="analytics_quota_period_monthly">Monthly</string>
+    <string name="analytics_quota_thresholds">Alert Thresholds (%)</string>
+    <string name="analytics_apply_custom_range">Apply Range</string>
+
+    <string name="router_generic_title">Connected Gateway Info</string>
+    <string name="router_generic_unsupported_title">Standard / Unsupported Router</string>
+    <string name="router_generic_unsupported_body">Traffic monitoring, historical analytics, and per-network quotas work normally on all networks. Router-specific hardware controls currently support Huawei HiLink gateways only.</string>
 </resources>

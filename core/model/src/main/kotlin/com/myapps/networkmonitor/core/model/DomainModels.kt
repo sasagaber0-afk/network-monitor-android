@@ -38,8 +38,52 @@ data class NetworkIdentity(
     val userOverrideHotspot: Boolean? = null,
     val displayName: String = "",
     val nameUnavailableReason: NetworkNameAvailabilityReason = NetworkNameAvailabilityReason.NONE,
+    val connectionType: ConnectionType = ConnectionType.fromTransport(transportType, isHotspot),
+    val isVpnActive: Boolean = false,
+    val isMetered: Boolean = isHotspot || transportType == NetworkTransportType.CELLULAR,
+    val isRoaming: Boolean = false,
+    val isValidated: Boolean = false,
+    val hotspotHostState: HotspotHostState = HotspotHostState.UNKNOWN,
+    val identitySource: IdentitySource = IdentitySource.UNAVAILABLE,
+    val identityConfidence: IdentityConfidence = IdentityConfidence.LOW,
+    val measurementSource: MeasurementSource = MeasurementSource.UNAVAILABLE,
+    val measurementQuality: MeasurementQuality = MeasurementQuality.UNAVAILABLE,
 ) {
     fun resolvedDisplayName(): String = NetworkDisplayNameResolver.resolve(this)
+
+    fun toSnapshot(
+        localIp: String? = null,
+        networkHandle: Long? = null,
+        hasInternet: Boolean = true,
+        timestampEpochMs: Long = System.currentTimeMillis(),
+    ): NetworkSnapshot = NetworkSnapshot(
+        stableIdentityId = fingerprintId,
+        displayName = displayName.ifBlank { resolvedDisplayName() },
+        connectionType = connectionType,
+        underlyingTransport = transportType,
+        isVpnActive = isVpnActive,
+        networkHandle = networkHandle,
+        ssid = ssid,
+        bssid = gatewayMac,
+        carrierName = carrierName,
+        interfaceName = interfaceName,
+        localIp = localIp,
+        gatewayIp = gatewayIp,
+        subnetCidr = subnetCidr,
+        isMetered = isMetered,
+        isRoaming = isRoaming,
+        isValidated = isValidated,
+        hasInternet = hasInternet,
+        hotspotClientDetected = isHotspot,
+        hotspotClientConfidence = confidence,
+        hotspotHostState = hotspotHostState,
+        identitySource = identitySource,
+        identityConfidence = identityConfidence,
+        nameUnavailableReason = nameUnavailableReason,
+        measurementSource = measurementSource,
+        measurementQuality = measurementQuality,
+        timestampEpochMs = timestampEpochMs,
+    )
 }
 
 data class InterfaceCounters(

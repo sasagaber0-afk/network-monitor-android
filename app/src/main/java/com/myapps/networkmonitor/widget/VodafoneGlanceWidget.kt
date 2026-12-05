@@ -58,12 +58,16 @@ class VodafoneGlanceWidget : GlanceAppWidget() {
     @Composable
     private fun WidgetContent(state: DashboardUiState) {
         val vf = state.vodafoneState
-        val netLabel = state.activeNetwork?.resolvedDisplayName() ?: "Offline"
+        val unit = state.preferences.speedDisplayUnit
+        val netLabel = state.activeNetwork?.resolvedDisplayName()
+            ?: state.networkSnapshot?.displayName
+            ?: "Disconnected"
         val remData = (state.vodafoneEffectiveDataBytes ?: vf.metadata.remainingDataBytes)
             ?.let { SpeedFormatter.formatDataVolume(it) } ?: "—"
+        val todayUsed = SpeedFormatter.formatDataVolume(state.todayBytesIn + state.todayBytesOut)
         val balStr = vf.metadata.balanceAmount
             ?.let { "${String.format(Locale.US, "%.2f", it)} ${vf.metadata.balanceCurrency}" } ?: "—"
-        val speedStr = "↓ ${SpeedFormatter.format(state.currentDownloadBps)}  ↑ ${SpeedFormatter.format(state.currentUploadBps)}"
+        val speedStr = "↓ ${SpeedFormatter.format(state.currentDownloadBps, unit)}  ↑ ${SpeedFormatter.format(state.currentUploadBps, unit)}"
 
         Column(
             modifier = GlanceModifier
@@ -83,13 +87,13 @@ class VodafoneGlanceWidget : GlanceAppWidget() {
                 text = speedStr,
                 style = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.Bold, color = GlanceTheme.colors.onSurface),
             )
-            Spacer(modifier = GlanceModifier.height(6.dp))
+            Spacer(modifier = GlanceModifier.height(4.dp))
             Text(
-                text = "Vodafone: $remData • Balance: $balStr",
+                text = "Today: $todayUsed • VF: $remData",
                 style = TextStyle(fontSize = 12.sp, color = GlanceTheme.colors.onSurfaceVariant),
             )
             Text(
-                text = "Guard: ${vf.gatewayConfig.mode.arabicLabel}",
+                text = "Balance: $balStr • Guard: ${vf.gatewayConfig.mode.arabicLabel}",
                 style = TextStyle(fontSize = 11.sp, color = GlanceTheme.colors.secondary),
             )
         }

@@ -33,4 +33,38 @@
     <string name="appearance_amoled">أسود أموليد داكن بالكامل</string>
     <string name="title_user_guide">دليل الاستخدام</string>
     <string name="action_user_guide">دليل الاستخدام</string>
+
+    <!-- v1.1.0 ذكاء الشبكة، المحاسبة الدقيقة، التحليلات التاريخية، والراوتر العام -->
+    <string name="overview_active_network_title">الشبكة النشطة وحصة الاستهلاك</string>
+    <string name="overview_disconnected">غير متصل</string>
+    <string name="overview_vpn_overlay_badge">VPN نشط</string>
+    <string name="overview_roaming_badge">تجوال</string>
+    <string name="overview_validated_badge">إنترنت مُتحقق</string>
+    <string name="overview_metered_badge">محدود الاستهلاك</string>
+    <string name="overview_hotspot_host_notice">نقطة اتصال الجهاز نشطة: قيود أندرويد تحد إحصائيات الأجهزة المتصلة إلى القياس الإجمالي فقط.</string>
+    <string name="overview_network_quota_title">حصة الشبكة (قياس الجهاز)</string>
+    <string name="overview_quota_remaining">المتبقي</string>
+    <string name="overview_quota_used">المستهلك الفعلي</string>
+    <string name="overview_quota_not_set">لم يتم تعيين حصة لهذه الشبكة</string>
+    <string name="quality_measured">مقاس بدقة</string>
+    <string name="quality_estimated">تقديري</string>
+    <string name="quality_permission_restricted">مقيد بالأذونات</string>
+    <string name="quality_unsupported">غير مدعوم</string>
+    <string name="quality_unavailable">غير متاح</string>
+
+    <string name="analytics_all_networks">جميع الشبكات</string>
+    <string name="analytics_all_types">جميع الأنواع</string>
+    <string name="analytics_period_summary">ملخص استهلاك الفترة</string>
+    <string name="analytics_top_networks">الاستهلاك حسب الشبكة</string>
+    <string name="analytics_no_data">لا توجد بيانات مسجلة لهذه الفترة حتى الآن.</string>
+    <string name="analytics_network_quota_config">إعدادات حصة الشبكة</string>
+    <string name="analytics_quota_enabled">تفعيل تنبيهات الحصة</string>
+    <string name="analytics_quota_period_daily">يومي</string>
+    <string name="analytics_quota_period_monthly">شهري</string>
+    <string name="analytics_quota_thresholds">نسب التنبيه (%)</string>
+    <string name="analytics_apply_custom_range">تطبيق النطاق</string>
+
+    <string name="router_generic_title">معلومات البوابة المتصلة</string>
+    <string name="router_generic_unsupported_title">راوتر قياسي / غير مدعوم للتحكم</string>
+    <string name="router_generic_unsupported_body">يعمل مراقب الاستهلاك والتحليلات وحصص الشبكات بشكل طبيعي على جميع الشبكات. أوامر التحكم المتقدمة تدعم راوترات هواوي HiLink فقط حالياً.</string>
 </resources>

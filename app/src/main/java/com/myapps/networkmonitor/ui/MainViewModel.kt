@@ -10,17 +10,27 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.myapps.networkmonitor.BuildConfig
+import com.myapps.networkmonitor.core.analytics.AnalyticsQuery
+import com.myapps.networkmonitor.core.analytics.QuotaForecastSummary
 import com.myapps.networkmonitor.core.analytics.UsageAnalyticsEngine
 import com.myapps.networkmonitor.core.companion.VodafoneCompanionSyncClient
+import com.myapps.networkmonitor.core.database.FlushTrigger
 import com.myapps.networkmonitor.core.database.NetworkDatabaseRepository
+import com.myapps.networkmonitor.core.database.NetworkEntity
 import com.myapps.networkmonitor.core.database.PreferencesStore
+import com.myapps.networkmonitor.core.database.UsageAccumulator
 import com.myapps.networkmonitor.core.database.toModel
+import com.myapps.networkmonitor.core.database.toQuotaConfig
+import com.myapps.networkmonitor.core.model.AnalyticsTimeRange
 import com.myapps.networkmonitor.core.model.AppQuotaAction
 import com.myapps.networkmonitor.core.model.AppRuleRecord
 import com.myapps.networkmonitor.core.model.BillingCycleCalculator
 import com.myapps.networkmonitor.core.model.CleanBrowsingPreset
 import com.myapps.networkmonitor.core.model.HotspotConfidence
+import com.myapps.networkmonitor.core.model.MeasurementQuality
 import com.myapps.networkmonitor.core.model.MenuBarContentMode
+import com.myapps.networkmonitor.core.model.NetworkQuotaConfig
+import com.myapps.networkmonitor.core.model.QuotaPeriodType
 import com.myapps.networkmonitor.core.model.RouterAntennaMode
 import com.myapps.networkmonitor.core.model.RouterDevicePolicyRecord
 import com.myapps.networkmonitor.core.model.RouterHardwareTimeRule
@@ -35,6 +45,7 @@ import com.myapps.networkmonitor.core.monitoring.AndroidNetworkIdentifier
 import com.myapps.networkmonitor.core.monitoring.AndroidRouteResolver
 import com.myapps.networkmonitor.core.network.NetworkDiagnosticsEngine
 import com.myapps.networkmonitor.core.router.HuaweiHiLinkClient
+import com.myapps.networkmonitor.core.router.RouterProviderRegistry
 import com.myapps.networkmonitor.core.router.RouterURLFilterEntry
 import com.myapps.networkmonitor.core.updater.AppUpdater
 import com.myapps.networkmonitor.core.updater.ReleaseManifest
@@ -68,9 +79,11 @@ class MainViewModel @Inject constructor(
     private val networkIdentifier: AndroidNetworkIdentifier,
     private val diagnosticsEngine: NetworkDiagnosticsEngine,
     private val hiLinkClient: HuaweiHiLinkClient,
+    private val routerProviderRegistry: RouterProviderRegistry,
     private val vodafoneEngine: VodafoneQuotaSyncEngine,
     private val companionClient: VodafoneCompanionSyncClient,
     private val analyticsEngine: UsageAnalyticsEngine,
+    private val usageAccumulator: UsageAccumulator,
     private val vpnController: VpnGuardController,
     private val appUpdater: AppUpdater,
 ) : ViewModel() {
@@ -98,7 +111,13 @@ class MainViewModel @Inject constructor(
                     } else {
                         id
                     }
-                    runtimeHub.updateState { it.copy(activeNetwork = it.activeNetwork ?: resolved) }
+                    val snap = networkIdentifier.currentSnapshot.value
+                    runtimeHub.updateState {
+                        it.copy(
+                            activeNetwork = it.activeNetwork ?: resolved,
+                            networkSnapshot = it.networkSnapshot ?: snap,
+                        )
+                    }
                 }
             }
         }
@@ -127,7 +146,8 @@ class MainViewModel @Inject constructor(
                 confidence = if (overrideHotspot != null) HotspotConfidence.USER_OVERRIDDEN else active.confidence,
                 userOverrideHotspot = overrideHotspot,
             )
-            runtimeHub.updateState { it.copy(activeNetwork = updatedIdentity) }
+            val snap = networkIdentifier.currentSnapshot.value
+            runtimeHub.updateState { it.copy(activeNetwork = updatedIdentity, networkSnapshot = snap) }
         }
         refreshKnownNetworksAndAnalytics(networkId)
     }
@@ -135,40 +155,115 @@ class MainViewModel @Inject constructor(
     fun setMonthlyQuota(networkId: String, quotaGb: Long?, billingDay: Int) = viewModelScope.launch {
         val cur = repository.db.networkDao().getById(networkId) ?: return@launch
         val bytes = quotaGb?.takeIf { it > 0L }?.let { it * 1_000_000_000L }
-        val clampedDay = billingDay.coerceIn(1, 31)
-        repository.db.networkDao().updateOverrides(
+        val existingCfg = cur.toQuotaConfig()
+        val cfg = NetworkQuotaConfig(
             networkId = networkId,
-            friendlyName = cur.userFriendlyName,
-            userOverrideHotspot = cur.userOverrideHotspot,
-            monthlyQuotaBytes = bytes,
-            billingCycleDay = clampedDay,
+            enabled = bytes != null,
+            quotaBytes = bytes,
+            periodType = QuotaPeriodType.MONTHLY,
+            billingCycleDay = billingDay.coerceIn(1, 31),
+            unit = "GB",
+            warningThresholdsPct = existingCfg.warningThresholdsPct,
         )
-        val updated = cur.copy(monthlyQuotaBytes = bytes, billingCycleDay = clampedDay)
-        runtimeHub.refreshCycleUsageForNetwork(networkId, updated)
-        refreshKnownNetworksAndAnalytics(networkId)
-        setStatus("Saved monthly quota settings.")
+        persistAndApplyQuotaConfig(cfg)
+    }
+
+    fun saveNetworkQuotaConfig(config: NetworkQuotaConfig) = viewModelScope.launch {
+        persistAndApplyQuotaConfig(config)
+    }
+
+    private suspend fun persistAndApplyQuotaConfig(config: NetworkQuotaConfig) {
+        repository.saveNetworkQuotaConfig(config)
+        val updated = repository.db.networkDao().getById(config.networkId)
+        if (config.networkId == uiState.value.activeNetwork?.fingerprintId) {
+            runtimeHub.refreshCycleUsageForNetwork(
+                netId = config.networkId,
+                netEntity = updated,
+                measurementQuality = uiState.value.activeNetwork?.measurementQuality ?: MeasurementQuality.MEASURED,
+            )
+        }
+        runQueryAnalyticsInternal(uiState.value.analyticsQuery)
+        setStatus("Saved network quota settings.")
+    }
+
+    fun queryAnalytics(query: AnalyticsQuery) = viewModelScope.launch {
+        runCatching {
+            runQueryAnalyticsInternal(query)
+        }.onFailure { err ->
+            Log.w("MainViewModel", "Analytics query warning: ${err.javaClass.simpleName}: ${err.message}")
+        }
     }
 
     fun refreshKnownNetworksAndAnalytics(selectedNetId: String? = null, daysBack: Int = 30) = viewModelScope.launch {
-        val nets = repository.db.networkDao().getAll()
-        val targetId = selectedNetId ?: uiState.value.activeNetwork?.fingerprintId ?: nets.firstOrNull()?.id
-        val series = if (targetId != null) analyticsEngine.buildDailyUsageSeries(targetId, daysBack) else emptyList()
+        runCatching {
+            val nets = repository.db.networkDao().getAll()
+            val targetId = selectedNetId ?: uiState.value.activeNetwork?.fingerprintId ?: nets.firstOrNull()?.id
+            val mappedRange = when {
+                daysBack <= 1 -> AnalyticsTimeRange.TODAY
+                daysBack <= 7 -> AnalyticsTimeRange.CURRENT_WEEK
+                daysBack <= 31 -> AnalyticsTimeRange.CURRENT_MONTH
+                else -> AnalyticsTimeRange.ALL_TIME
+            }
+            val query = AnalyticsQuery(
+                timeRange = mappedRange,
+                networkId = targetId,
+                connectionType = uiState.value.analyticsQuery.connectionType,
+            )
+            runQueryAnalyticsInternal(query, nets)
+        }.onFailure { err ->
+            Log.w("MainViewModel", "Analytics refresh warning: ${err.javaClass.simpleName}: ${err.message}")
+        }
+    }
+
+    private suspend fun runQueryAnalyticsInternal(
+        query: AnalyticsQuery,
+        preloadedNets: List<NetworkEntity>? = null,
+    ) {
+        val nets = preloadedNets ?: repository.db.networkDao().getAll()
+        val uncommitted = usageAccumulator.uncommittedSnapshot()
+        val report = analyticsEngine.queryReport(query, uncommitted)
+        val targetId = query.networkId ?: uiState.value.activeNetwork?.fingerprintId ?: nets.firstOrNull()?.id
         val netEntity = targetId?.let { id -> nets.firstOrNull { it.id == id } }
-        val quotaBytes = netEntity?.monthlyQuotaBytes
-        val forecast = if (quotaBytes != null && targetId != null) {
-            val nowSec = Instant.now().epochSecond
-            val cycleStart = BillingCycleCalculator.cycleStartEpochSec(nowSec, netEntity.billingCycleDay)
-            val nextReset = BillingCycleCalculator.nextResetEpochSec(nowSec, netEntity.billingCycleDay)
-            val elapsedSec = (nowSec - cycleStart).coerceAtLeast(60L)
-            val totalSec = (nextReset - cycleStart).coerceAtLeast(86_400L)
-            UsageAnalyticsEngine.forecastCycle(uiState.value.cycleUsedBytes, quotaBytes, elapsedSec, totalSec)
-        } else null
-        runtimeHub.updateState { it.copy(knownNetworks = nets, dailyUsageSeries = series, quotaForecast = forecast) }
+        val forecast = computeForecastForNetwork(targetId, netEntity)
+        runtimeHub.updateState {
+            it.copy(
+                knownNetworks = nets,
+                analyticsQuery = query,
+                analyticsReport = report,
+                dailyUsageSeries = report.dailySeries,
+                hourlyUsageSeries = report.hourlySeries,
+                quotaForecast = forecast,
+            )
+        }
+    }
+
+    private suspend fun computeForecastForNetwork(
+        targetId: String?,
+        netEntity: NetworkEntity?,
+    ): QuotaForecastSummary? {
+        if (netEntity == null || !netEntity.quotaEnabled) return null
+        val quotaBytes = netEntity.monthlyQuotaBytes ?: return null
+        if (targetId == null || quotaBytes <= 0L) return null
+        val nowSec = Instant.now().epochSecond
+        val cycleStart = BillingCycleCalculator.cycleStartEpochSec(nowSec, netEntity.billingCycleDay)
+        val nextReset = BillingCycleCalculator.nextResetEpochSec(nowSec, netEntity.billingCycleDay)
+        val cycleDb = repository.db.usageHourlyDao().sumSince(targetId, cycleStart)
+        val cycleRam = usageAccumulator.uncommittedTotalFor(targetId, cycleStart)
+        val cycleUsed = cycleDb.totalIn + cycleDb.totalOut + cycleRam.first + cycleRam.second
+        val elapsedSec = (nowSec - cycleStart).coerceAtLeast(60L)
+        val totalSec = (nextReset - cycleStart).coerceAtLeast(86_400L)
+        return UsageAnalyticsEngine.forecastCycle(cycleUsed, quotaBytes, elapsedSec, totalSec)
     }
 
     fun deleteSavedNetwork(networkId: String) = viewModelScope.launch {
+        usageAccumulator.discardNetwork(networkId)
         repository.db.networkDao().deleteById(networkId)
-        refreshKnownNetworksAndAnalytics()
+        if (uiState.value.activeNetwork?.fingerprintId == networkId) {
+            runtimeHub.refreshCycleUsageForNetwork(null, null)
+        }
+        val curQuery = uiState.value.analyticsQuery
+        val nextQuery = if (curQuery.networkId == networkId) curQuery.copy(networkId = null) else curQuery
+        runQueryAnalyticsInternal(nextQuery)
         setStatus("Deleted saved network profile.")
     }
 
@@ -180,7 +275,7 @@ class MainViewModel @Inject constructor(
         setStatus("Monitoring service stopping.")
     }
 
-    // MARK: - Router Actions (Huawei B535 / HiLink)
+    // MARK: - Router Actions (Huawei HiLink & Generic Gateway Registry)
 
     private fun currentGatewayIp(): String? =
         uiState.value.activeNetwork?.gatewayIp ?: uiState.value.routerSnapshot?.gatewayIp
@@ -195,9 +290,26 @@ class MainViewModel @Inject constructor(
     fun refreshRouterDetails() = viewModelScope.launch {
         runCatching {
             val route = routeResolver.resolveCurrentRoute()
-            val gw = route?.gatewayIp ?: currentGatewayIp() ?: return@launch
+            val gw = route?.gatewayIp ?: currentGatewayIp()
             val wifiNet = route?.physicalNetwork
-            val snap = hiLinkClient.fetchTelemetry(gw, wifiNetwork = wifiNet)
+            val info = routerProviderRegistry.fetchRouterInfo(gatewayIp = gw, wifiNetwork = wifiNet)
+            if (!info.isHuaweiHiLink || gw == null) {
+                runtimeHub.updateState {
+                    it.copy(
+                        genericRouterInfo = info,
+                        routerSnapshot = null,
+                        routerBlockedWebsites = emptyList(),
+                        routerNetMode = null,
+                        routerTimeRules = emptyList(),
+                        routerStaticLeases = emptyList(),
+                        routerSmsInbox = emptyList(),
+                        routerPerDeviceBlocks = emptyList(),
+                        routerActionMessage = info.unavailableReason ?: it.routerActionMessage,
+                    )
+                }
+                return@launch
+            }
+            val snap = info.rawTelemetry ?: hiLinkClient.fetchTelemetry(gw, wifiNetwork = wifiNet)
             val urls = hiLinkClient.fetchBlockedWebsites(gw, wifiNetwork = wifiNet)
             val netMode = hiLinkClient.fetchNetMode(gw, wifiNetwork = wifiNet)
             val (rules, _) = hiLinkClient.fetchHardwareTimeRules(gw, wifiNetwork = wifiNet)
@@ -206,6 +318,7 @@ class MainViewModel @Inject constructor(
             val perDev = snap?.let { hiLinkClient.fetchPerDeviceSiteBlocks(gw, it.devices, wifiNetwork = wifiNet) }.orEmpty()
             runtimeHub.updateState {
                 it.copy(
+                    genericRouterInfo = info,
                     routerSnapshot = snap ?: it.routerSnapshot,
                     routerBlockedWebsites = urls,
                     routerNetMode = netMode,
@@ -378,7 +491,7 @@ class MainViewModel @Inject constructor(
         val nowSec = Instant.now().epochSecond
         val current = uiState.value.vodafoneState
         var newMeta = current.metadata
-        var captured = current.metadata.capturedRequests.toMutableList()
+        val captured = current.metadata.capturedRequests.toMutableList()
         var syncedCount = 0
 
         for (blk in blocks) {
@@ -679,6 +792,7 @@ class MainViewModel @Inject constructor(
 
     fun exportCsvAndShare(onShareIntent: (Intent) -> Unit) = viewModelScope.launch {
         runCatching {
+            runCatching { usageAccumulator.flush(FlushTrigger.MANUAL) }
             val dir = File(context.filesDir, "exports").apply { mkdirs() }
             val file = File(dir, "network_usage_${Instant.now().epochSecond}.csv")
             val ok = analyticsEngine.exportCsvReport(file)
@@ -698,6 +812,7 @@ class MainViewModel @Inject constructor(
 
     fun exportSqliteAndShare(onShareIntent: (Intent) -> Unit) = viewModelScope.launch {
         runCatching {
+            runCatching { usageAccumulator.flush(FlushTrigger.MANUAL) }
             val dir = File(context.filesDir, "exports").apply { mkdirs() }
             val file = File(dir, "network_monitor_backup_${Instant.now().epochSecond}.db")
             val ok = analyticsEngine.backupSqliteDatabase(context, file)
