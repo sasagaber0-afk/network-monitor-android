@@ -336,7 +336,7 @@ class NetworkMonitorService : Service() {
                             bytesOutDelta = recovered.second,
                             bytesInPerSec = 0.0,
                             bytesOutPerSec = 0.0,
-                            isGapFill = true,
+                            isInterfaceReset = false,
                             timestampEpochMs = nowMs,
                         )
                     )
@@ -382,12 +382,10 @@ class NetworkMonitorService : Service() {
         }
 
         var appRules = runtimeHub.uiState.value.appRules
-        val resetAppIds = appQuotaEvaluator.appsToUnblockOnPeriodRollover(appRules, nowMs)
-        if (resetAppIds.isNotEmpty()) {
-            for (pkg in resetAppIds) {
-                appRules.firstOrNull { it.appId == pkg }?.let { r ->
-                    repository.saveAppRule(r.copy(hotspotShieldBlocked = false))
-                }
+        val unblockedRules = appQuotaEvaluator.appsToUnblockOnPeriodRollover(appRules, nowMs)
+        if (unblockedRules.isNotEmpty()) {
+            for (rule in unblockedRules) {
+                repository.saveAppRule(rule)
             }
             appRules = repository.getAppRules()
             vpnGuardController.updateAppRules(appRules)

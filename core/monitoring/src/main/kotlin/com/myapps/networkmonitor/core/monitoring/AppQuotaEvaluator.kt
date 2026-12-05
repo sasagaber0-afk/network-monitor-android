@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Process
 import com.myapps.networkmonitor.core.model.AppQuotaAction
 import com.myapps.networkmonitor.core.model.AppRuleRecord
+import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.concurrent.ConcurrentHashMap
@@ -42,11 +43,14 @@ class AppQuotaEvaluator(
     @Volatile
     private var lastEvalMs: Long = 0L
 
-    fun appsToUnblockOnPeriodRollover(rules: List<AppRuleRecord>): List<AppRuleRecord> {
+    fun appsToUnblockOnPeriodRollover(
+        rules: List<AppRuleRecord>,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<AppRuleRecord> {
         val toUnblock = mutableListOf<AppRuleRecord>()
         for (rule in rules) {
             val isMonthly = rule.quotaPeriod.equals("monthly", ignoreCase = true)
-            val currentKey = periodKey(isMonthly)
+            val currentKey = periodKey(isMonthly, nowMs)
             val prevKey = lastActivePeriodKeys.put(rule.appId, currentKey)
             if (prevKey != null && prevKey != currentKey && rule.hotspotShieldBlocked && (rule.quotaBytes ?: 0L) > 0L) {
                 toUnblock += rule.copy(hotspotShieldBlocked = false)
@@ -111,7 +115,7 @@ class AppQuotaEvaluator(
         if (rule.quotaHotspotOnly && !isHotspotActive) return
         val quotaBytes = rule.quotaBytes ?: return
         val isMonthly = rule.quotaPeriod.equals("monthly", ignoreCase = true)
-        val key = periodKey(isMonthly)
+        val key = periodKey(isMonthly, nowMs)
         lastActivePeriodKeys[rule.appId] = key
         val scope = if (rule.quotaHotspotOnly) {
             if (isCellularActive) "hotspot_mobile" else "hotspot_wifi"
@@ -120,9 +124,9 @@ class AppQuotaEvaluator(
         }
         val usageMap = uidUsageByPeriod.getOrPut("${key}_$scope") {
             if (rule.quotaHotspotOnly) {
-                queryUidBytes(periodStartMs(isMonthly), nowMs, mobileOnly = isCellularActive)
+                queryUidBytes(periodStartMs(isMonthly, nowMs), nowMs, mobileOnly = isCellularActive)
             } else {
-                queryCombinedUidBytes(periodStartMs(isMonthly), nowMs)
+                queryCombinedUidBytes(periodStartMs(isMonthly, nowMs), nowMs)
             }
         }
         val uid = resolveUid(rule.appId) ?: return
@@ -145,13 +149,16 @@ class AppQuotaEvaluator(
         notifiedLevels[rule.appId] = key to level
     }
 
-    private fun periodStartMs(monthly: Boolean): Long {
-        val date = if (monthly) LocalDate.now().withDayOfMonth(1) else LocalDate.now()
+    private fun periodStartMs(monthly: Boolean, nowMs: Long = System.currentTimeMillis()): Long {
+        val base = Instant.ofEpochMilli(nowMs).atZone(ZoneId.systemDefault()).toLocalDate()
+        val date = if (monthly) base.withDayOfMonth(1) else base
         return date.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
     }
 
-    private fun periodKey(monthly: Boolean): String =
-        if (monthly) LocalDate.now().withDayOfMonth(1).toString() else LocalDate.now().toString()
+    private fun periodKey(monthly: Boolean, nowMs: Long = System.currentTimeMillis()): String {
+        val base = Instant.ofEpochMilli(nowMs).atZone(ZoneId.systemDefault()).toLocalDate()
+        return if (monthly) base.withDayOfMonth(1).toString() else base.toString()
+    }
 
     private fun resolveUid(pkg: String): Int? = runCatching {
         if (Build.VERSION.SDK_INT >= 33) {

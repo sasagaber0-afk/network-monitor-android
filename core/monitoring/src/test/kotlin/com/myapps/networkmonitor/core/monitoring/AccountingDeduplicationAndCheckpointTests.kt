@@ -159,15 +159,15 @@ class AccountingDeduplicationAndCheckpointTests {
         )
 
         // First call establishes current day/month keys -> nothing unblocked yet
-        val firstPass = evaluator.appsToUnblockOnPeriodRollover(rules, nowMs = 1_700_000_000_000L)
+        val firstPass = evaluator.appsToUnblockOnPeriodRollover(rules, nowMs = 1_700_000_000_000L).map { it.appId }
         assertTrue(firstPass.isEmpty())
 
         // +2 days later -> daily blocked app unblocks, monthly stays blocked, manual no-quota block stays blocked
-        val twoDaysLater = evaluator.appsToUnblockOnPeriodRollover(rules, nowMs = 1_700_000_000_000L + 2L * 86_400_000L)
+        val twoDaysLater = evaluator.appsToUnblockOnPeriodRollover(rules, nowMs = 1_700_000_000_000L + 2L * 86_400_000L).map { it.appId }
         assertEquals(listOf("com.daily.blocked"), twoDaysLater)
 
         // +35 days later (month rollover too) -> both quota apps unblock on rollover, manual block untouched
-        val nextMonth = evaluator.appsToUnblockOnPeriodRollover(rules, nowMs = 1_700_000_000_000L + 35L * 86_400_000L)
+        val nextMonth = evaluator.appsToUnblockOnPeriodRollover(rules, nowMs = 1_700_000_000_000L + 35L * 86_400_000L).map { it.appId }
         assertTrue("com.daily.blocked" in nextMonth)
         assertTrue("com.monthly.blocked" in nextMonth)
         assertTrue("com.manual.blocked" !in nextMonth)
