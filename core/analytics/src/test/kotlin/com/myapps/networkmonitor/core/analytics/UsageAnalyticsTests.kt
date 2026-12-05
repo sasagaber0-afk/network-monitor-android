@@ -105,14 +105,17 @@ class UsageAnalyticsTests {
         assertEquals(nowSec - 100L, custom.endEpochSec)
         assertTrue(custom.preferHourlyGranularity)
 
+        val earliest = nowSec - 90L * 86_400L
+        val expectedAlignedStart = java.time.Instant.ofEpochSecond(earliest).atZone(nyZone).toLocalDate()
+            .atStartOfDay(nyZone).toEpochSecond()
         val allTime = UsageAnalyticsEngine.resolveTimeBounds(
             range = AnalyticsTimeRange.ALL_TIME,
             nowEpochSec = nowSec,
             zoneId = nyZone,
-            earliestRecordedEpochSec = nowSec - 90L * 86_400L,
+            earliestRecordedEpochSec = earliest,
         )
         assertNull(allTime.prevStartEpochSec)
-        assertEquals(nowSec - 90L * 86_400L, allTime.startEpochSec)
+        assertEquals(expectedAlignedStart, allTime.startEpochSec)
     }
 
     @Test
