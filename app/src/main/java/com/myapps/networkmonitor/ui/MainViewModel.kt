@@ -241,7 +241,8 @@ class MainViewModel @Inject constructor(
         targetId: String?,
         netEntity: NetworkEntity?,
     ): QuotaForecastSummary? {
-        val quotaBytes = netEntity?.monthlyQuotaBytes ?: return null
+        if (netEntity == null || !netEntity.quotaEnabled) return null
+        val quotaBytes = netEntity.monthlyQuotaBytes ?: return null
         if (targetId == null || quotaBytes <= 0L) return null
         val nowSec = Instant.now().epochSecond
         val cycleStart = BillingCycleCalculator.cycleStartEpochSec(nowSec, netEntity.billingCycleDay)
@@ -255,7 +256,11 @@ class MainViewModel @Inject constructor(
     }
 
     fun deleteSavedNetwork(networkId: String) = viewModelScope.launch {
+        usageAccumulator.discardNetwork(networkId)
         repository.db.networkDao().deleteById(networkId)
+        if (uiState.value.activeNetwork?.fingerprintId == networkId) {
+            runtimeHub.refreshCycleUsageForNetwork(null, null)
+        }
         val curQuery = uiState.value.analyticsQuery
         val nextQuery = if (curQuery.networkId == networkId) curQuery.copy(networkId = null) else curQuery
         runQueryAnalyticsInternal(nextQuery)

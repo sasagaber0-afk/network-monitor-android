@@ -11,6 +11,7 @@ import com.myapps.networkmonitor.core.model.AnalyticsTimeRange
 import com.myapps.networkmonitor.core.model.ConnectionType
 import com.myapps.networkmonitor.core.model.MeasurementQuality
 import com.myapps.networkmonitor.core.model.NetworkDisplayNameResolver
+import com.myapps.networkmonitor.core.model.NetworkTransportType
 import dagger.Module
 import dagger.Provides
 import dagger.assisted.Assisted
@@ -186,9 +187,11 @@ class UsageAnalyticsEngine @Inject constructor(
             sinceDayStartEpoch = sinceDayStart,
             untilDayStartEpoch = untilDayStart,
         )
-        // Prefer exact hourly bounds sum for hourly-bounded ranges, fallback to daily table for pruned history beyond 90d
-        val useDailyTotals = bounds.startEpochSec == sinceDayStart &&
-            (dailyTableSum.totalIn + dailyTableSum.totalOut) > (hourlySum.totalIn + hourlySum.totalOut)
+        // Prefer daily table for daily-bounded ranges when daily has >90d unpruned totals or connectionType filtering
+        val useDailyTotals = bounds.startEpochSec == sinceDayStart && (
+            (dailyTableSum.totalIn + dailyTableSum.totalOut) > (hourlySum.totalIn + hourlySum.totalOut) ||
+                connFilter != null
+            )
         val totalIn = (if (useDailyTotals) dailyTableSum.totalIn else hourlySum.totalIn) + uncommIn
         val totalOut = (if (useDailyTotals) dailyTableSum.totalOut else hourlySum.totalOut) + uncommOut
         val totalBytes = totalIn + totalOut
@@ -226,6 +229,8 @@ class UsageAnalyticsEngine @Inject constructor(
             query = query,
             startEpochSec = bounds.startEpochSec,
             endEpochSec = bounds.endEpochSec,
+            sinceDayStartEpoch = sinceDayStart,
+            untilDayStartEpoch = untilDayStart,
             uncommittedDeltas = matchingUncommitted,
         )
 
@@ -256,6 +261,8 @@ class UsageAnalyticsEngine @Inject constructor(
         query: AnalyticsQuery,
         startEpochSec: Long,
         endEpochSec: Long,
+        sinceDayStartEpoch: Long,
+        untilDayStartEpoch: Long,
         uncommittedDeltas: List<HourlyUsageDelta>,
     ): List<NetworkBreakdownItem> {
         val networks = repository.db.networkDao().getAll()
@@ -264,14 +271,24 @@ class UsageAnalyticsEngine @Inject constructor(
         val rawItems = mutableListOf<NetworkBreakdownItem>()
         for (net in networks) {
             val netSum = repository.db.usageHourlyDao().sumRange(net.id, connFilter, startEpochSec, endEpochSec)
+            val dailySum = if (startEpochSec == sinceDayStartEpoch) {
+                repository.db.networkUsageDailyDao().sumDailyRange(net.id, connFilter, sinceDayStartEpoch, untilDayStartEpoch)
+            } else {
+                null
+            }
+            val useDaily = dailySum != null && (
+                (dailySum.totalIn + dailySum.totalOut) > (netSum.totalIn + netSum.totalOut) || connFilter != null
+                )
+            val baseIn = if (useDaily) dailySum!!.totalIn else netSum.totalIn
+            val baseOut = if (useDaily) dailySum!!.totalOut else netSum.totalOut
             val unIn = uncommittedDeltas.filter { it.networkId == net.id }.sumOf { it.bytesIn }
             val unOut = uncommittedDeltas.filter { it.networkId == net.id }.sumOf { it.bytesOut }
-            val totalIn = netSum.totalIn + unIn
-            val totalOut = netSum.totalOut + unOut
+            val totalIn = baseIn + unIn
+            val totalOut = baseOut + unOut
             if (totalIn + totalOut <= 0L) continue
-            val conn = ConnectionType.entries.firstOrNull { it.wireValue == net.transportType }
-                ?: if (net.isHotspot && net.transportType == "wifi") ConnectionType.HOTSPOT_CLIENT else ConnectionType.WIFI
-            val resolvedConn = if (net.transportType == "wifi" && net.isHotspot) ConnectionType.HOTSPOT_CLIENT else conn
+            val transport = NetworkTransportType.entries.firstOrNull { it.wireValue == net.transportType }
+                ?: NetworkTransportType.OTHER
+            val resolvedConn = ConnectionType.fromTransport(transport, isHotspotClient = net.isHotspot)
             val name = NetworkDisplayNameResolver.resolveForStored(
                 userFriendlyName = net.userFriendlyName,
                 ssid = net.ssid,
@@ -445,8 +462,14 @@ class UsageAnalyticsEngine @Inject constructor(
                     )
                 }
                 AnalyticsTimeRange.ALL_TIME -> {
-                    val start = (earliestRecordedEpochSec ?: 0L).coerceAtMost(todayStart)
-                    ResolvedTimeBounds(start, nowEpochSec, null, null, preferHourlyGranularity = false)
+                    val rawEarliest = (earliestRecordedEpochSec ?: 0L).coerceAtMost(todayStart)
+                    val alignedStart = if (rawEarliest > 0L) {
+                        Instant.ofEpochSecond(rawEarliest).atZone(zoneId).toLocalDate()
+                            .atStartOfDay(zoneId).toEpochSecond()
+                    } else {
+                        0L
+                    }
+                    ResolvedTimeBounds(alignedStart, nowEpochSec, null, null, preferHourlyGranularity = false)
                 }
             }
         }

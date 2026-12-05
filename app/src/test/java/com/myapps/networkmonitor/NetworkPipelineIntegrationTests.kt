@@ -25,6 +25,7 @@ import com.myapps.networkmonitor.core.model.VodafoneAccountState
 import com.myapps.networkmonitor.core.model.VodafoneGatewayConfig
 import com.myapps.networkmonitor.core.model.VodafoneGatewayMode
 import com.myapps.networkmonitor.core.security.InMemorySecretVault
+import com.myapps.networkmonitor.core.vpn.TunnelRuntimeStats
 import com.myapps.networkmonitor.core.vpn.VpnGuardController
 import com.myapps.networkmonitor.service.BootCompletedReceiver
 import com.myapps.networkmonitor.service.MonitorRuntimeHub
@@ -137,6 +138,20 @@ class NetworkPipelineIntegrationTests {
             assertTrue(csvText.contains("300000000"))
             assertTrue(csvText.contains("100000000"))
 
+            // Increasing quota limit clears stale fired threshold deduplication states
+            repo.recordFiredQuotaThreshold("net_fiber_office", "daily_test", 80, 1_700_000_000L)
+            assertEquals(setOf(80), repo.getFiredQuotaThresholds("net_fiber_office", "daily_test"))
+            repo.saveNetworkQuotaConfig(
+                NetworkQuotaConfig("net_fiber_office", enabled = true, quotaBytes = 5_000_000_000L, periodType = QuotaPeriodType.DAILY)
+            )
+            assertTrue(repo.getFiredQuotaThresholds("net_fiber_office", "daily_test").isEmpty())
+
+            // Deleting an active network after discardNetwork prevents orphaned foreign-key flush failures
+            acc.record(TrafficTick("wlan0", 5_000L, 2_000L, 100.0, 50.0, false, nowMs + 1000L))
+            acc.discardNetwork("net_fiber_office")
+            db.networkDao().deleteById("net_fiber_office")
+            acc.flush(FlushTrigger.MANUAL) // must not throw
+
             // Transitioning to null (Disconnected) zeros active UI counters
             hub.refreshCycleUsageForNetwork(null, null)
             assertEquals(0L, hub.uiState.value.todayBytesIn)
@@ -169,14 +184,31 @@ class NetworkPipelineIntegrationTests {
                 )
             )
 
-            val controller = VpnGuardController(ctx)
-            assertFalse(controller.isHydratedFromPersistence)
-            controller.hydrateFromRepositoryIfNeeded(repo)
-            assertTrue(controller.isHydratedFromPersistence)
-            assertEquals(VodafoneGatewayMode.DATA_SAVER, controller.snapshot.value.mode)
-            assertTrue("com.video.app" in controller.snapshot.value.blockedPackages)
-            assertEquals(128_000L, controller.snapshot.value.packageRateLimitsBps["com.video.app"])
-            assertEquals(listOf("ads.example.com"), controller.snapshot.value.customBlockedDomains)
+            val freshController = VpnGuardController(ctx)
+            assertFalse(freshController.isHydratedFromPersistence)
+            freshController.hydrateFromRepositoryIfNeeded(repo)
+            assertTrue(freshController.isHydratedFromPersistence)
+            assertEquals(VodafoneGatewayMode.DATA_SAVER, freshController.snapshot.value.mode)
+            assertTrue("com.video.app" in freshController.snapshot.value.blockedPackages)
+            assertEquals(128_000L, freshController.snapshot.value.packageRateLimitsBps["com.video.app"])
+            assertEquals(listOf("ads.example.com"), freshController.snapshot.value.customBlockedDomains)
+
+            // Updating app rules externally must NOT prevent hydrateFromRepositoryIfNeeded from restoring persisted guard mode!
+            val rulesFirstController = VpnGuardController(ctx)
+            rulesFirstController.updateAppRules(listOf(AppRuleRecord("com.other.app", "Other", hotspotShieldBlocked = true)))
+            assertFalse(rulesFirstController.isHydratedFromPersistence)
+            rulesFirstController.hydrateFromRepositoryIfNeeded(repo)
+            assertTrue(rulesFirstController.isHydratedFromPersistence)
+            assertEquals(VodafoneGatewayMode.DATA_SAVER, rulesFirstController.snapshot.value.mode)
+            assertTrue("com.other.app" in rulesFirstController.snapshot.value.blockedPackages)
+            assertEquals(listOf("ads.example.com"), rulesFirstController.snapshot.value.customBlockedDomains)
+
+            // TunnelRuntimeStats.endSession resets stale payload counters
+            TunnelRuntimeStats.dlPayload.set(123_456L)
+            TunnelRuntimeStats.ulPayload.set(65_432L)
+            TunnelRuntimeStats.endSession()
+            assertEquals(0L, TunnelRuntimeStats.dlPayload.get())
+            assertEquals(0L, TunnelRuntimeStats.ulPayload.get())
 
             // BootCompletedReceiver must safely ignore non-boot actions without throwing
             BootCompletedReceiver().onReceive(ctx, Intent("android.intent.action.AIRPLANE_MODE"))

@@ -205,11 +205,25 @@ class UsageAccumulator(
     }
 
     suspend fun setActiveNetwork(network: NetworkIdentity?) {
-        val (sameNetwork, handoverFlushNeeded) = mutex.withLock {
-            val same = activeNetwork?.fingerprintId == network?.fingerprintId
-            same to (!same && (uncommittedIn + uncommittedOut) > 0L)
+        val (sameNetwork, attrChanged, handoverFlushNeeded) = mutex.withLock {
+            val prev = activeNetwork
+            val same = prev?.fingerprintId == network?.fingerprintId
+            val attrsDiffer = prev?.connectionType != network?.connectionType ||
+                prev?.measurementSource != network?.measurementSource ||
+                prev?.measurementQuality != network?.measurementQuality ||
+                prev?.isHotspot != network?.isHotspot ||
+                prev?.userFriendlyName != network?.userFriendlyName
+            if (same) {
+                activeNetwork = network
+            }
+            Triple(same, same && attrsDiffer, !same && (uncommittedIn + uncommittedOut) > 0L)
         }
-        if (sameNetwork) return
+        if (sameNetwork) {
+            if (attrChanged && network != null) {
+                runCatching { onEnsureNetwork(network) }
+            }
+            return
+        }
         if (handoverFlushNeeded) {
             runCatching { flush(FlushTrigger.NETWORK_HANDOVER) }
         }
@@ -221,6 +235,22 @@ class UsageAccumulator(
             activeNetwork = network
             activeLifetimeIn = loaded.first
             activeLifetimeOut = loaded.second
+        }
+    }
+
+    suspend fun discardNetwork(networkId: String) = mutex.withLock {
+        val keys = buffer.keys.filter { it.networkId == networkId }
+        for (k in keys) {
+            val removed = buffer.remove(k)
+            if (removed != null) {
+                uncommittedIn = (uncommittedIn - removed.bytesIn).coerceAtLeast(0L)
+                uncommittedOut = (uncommittedOut - removed.bytesOut).coerceAtLeast(0L)
+            }
+        }
+        if (activeNetwork?.fingerprintId == networkId) {
+            activeNetwork = null
+            activeLifetimeIn = 0L
+            activeLifetimeOut = 0L
         }
     }
 

@@ -442,6 +442,7 @@ class NetworkDatabaseRepository(
     }
 
     suspend fun saveNetworkQuotaConfig(config: NetworkQuotaConfig) {
+        val existing = db.networkDao().getById(config.networkId)?.toQuotaConfig()
         val thresholdsCsv = config.warningThresholdsPct
             .filter { it in 1..100 }
             .distinct()
@@ -450,16 +451,26 @@ class NetworkDatabaseRepository(
             .ifEmpty { "50,80,90,100" }
         val dailyQuota = if (config.periodType == QuotaPeriodType.DAILY) config.quotaBytes else null
         val monthlyQuota = if (config.periodType == QuotaPeriodType.MONTHLY) config.quotaBytes else null
-        db.networkDao().updateQuotaConfig(
-            networkId = config.networkId,
-            enabled = config.enabled,
-            periodType = config.periodType.wireValue,
-            dailyQuotaBytes = dailyQuota,
-            monthlyQuotaBytes = monthlyQuota,
-            billingCycleDay = config.billingCycleDay.coerceIn(1, 31),
-            quotaUnit = config.unit,
-            warningThresholdsCsv = thresholdsCsv,
-        )
+        db.withTransaction {
+            db.networkDao().updateQuotaConfig(
+                networkId = config.networkId,
+                enabled = config.enabled,
+                periodType = config.periodType.wireValue,
+                dailyQuotaBytes = dailyQuota,
+                monthlyQuotaBytes = monthlyQuota,
+                billingCycleDay = config.billingCycleDay.coerceIn(1, 31),
+                quotaUnit = config.unit,
+                warningThresholdsCsv = thresholdsCsv,
+            )
+            val quotaChanged = existing == null ||
+                existing.quotaBytes != config.quotaBytes ||
+                existing.periodType != config.periodType ||
+                existing.enabled != config.enabled ||
+                existing.warningThresholdsPct != config.warningThresholdsPct.filter { it in 1..100 }.distinct().sorted().ifEmpty { listOf(50, 80, 90, 100) }
+            if (quotaChanged) {
+                db.quotaAlertStateDao().clearAllForNetwork(config.networkId)
+            }
+        }
     }
 
     suspend fun loadNetworkQuotaConfig(networkId: String): NetworkQuotaConfig? =

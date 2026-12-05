@@ -29,6 +29,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -69,27 +70,40 @@ class VpnGuardController @Inject constructor(
     @Volatile
     var isHydratedFromPersistence: Boolean = false
         private set
+    @Volatile
+    private var rulesSetExternally: Boolean = false
+    @Volatile
+    private var modeSetExternally: Boolean = false
 
     suspend fun hydrateFromRepositoryIfNeeded(repository: NetworkDatabaseRepository) {
         if (isHydratedFromPersistence) return
         runCatching {
-            val rules = repository.getAppRules()
-            if (rules.isNotEmpty()) {
-                updateAppRules(rules)
+            if (!rulesSetExternally) {
+                val rules = repository.getAppRules()
+                if (rules.isNotEmpty()) {
+                    applyAppRulesInternal(rules)
+                }
             }
-            val vfState = repository.loadVodafoneState()
-            if (vfState != null) {
-                setGuardMode(
-                    mode = vfState.gatewayConfig.mode,
-                    customBlockedDomains = vfState.gatewayConfig.customBlockedDomains,
-                )
+            if (!modeSetExternally) {
+                val vfState = repository.loadVodafoneState()
+                if (vfState != null) {
+                    applyGuardModeInternal(
+                        mode = vfState.gatewayConfig.mode,
+                        customBlockedDomains = vfState.gatewayConfig.customBlockedDomains,
+                    )
+                }
             }
         }
         isHydratedFromPersistence = true
     }
 
     fun updateAppRules(rulesInput: List<AppRuleRecord>) {
-        isHydratedFromPersistence = true
+        rulesSetExternally = true
+        if (modeSetExternally) isHydratedFromPersistence = true
+        applyAppRulesInternal(rulesInput)
+    }
+
+    private fun applyAppRulesInternal(rulesInput: List<AppRuleRecord>) {
         val oldLimitPackages = _snapshot.value.packageRateLimitsBps.keys
         val oldBlocked = _snapshot.value.blockedPackages
         rulesByPackage.clear()
@@ -154,7 +168,12 @@ class VpnGuardController @Inject constructor(
     }
 
     fun setGuardMode(mode: VodafoneGatewayMode, customBlockedDomains: List<String> = _snapshot.value.customBlockedDomains) {
-        isHydratedFromPersistence = true
+        modeSetExternally = true
+        if (rulesSetExternally) isHydratedFromPersistence = true
+        applyGuardModeInternal(mode, customBlockedDomains)
+    }
+
+    private fun applyGuardModeInternal(mode: VodafoneGatewayMode, customBlockedDomains: List<String>) {
         val prevMode = _snapshot.value.mode
         _snapshot.update { it.copy(mode = mode, customBlockedDomains = customBlockedDomains) }
         if (_snapshot.value.isRunning && prevMode != mode) {
@@ -469,6 +488,7 @@ class NetworkMonitorVpnService : VpnService() {
     private val repository: NetworkDatabaseRepository by lazy {
         EntryPointAccessors.fromApplication(applicationContext, VpnServiceEntryPoint::class.java).repository()
     }
+    private val tunLock = Any()
     private var startupJob: Job? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -552,8 +572,9 @@ class NetworkMonitorVpnService : VpnService() {
         }
     }
 
-    private fun startVpn() {
-        if (tunInterface != null) return
+    private suspend fun startVpn() {
+        val callerJob = currentCoroutineContext()[Job]
+        if (synchronized(tunLock) { tunInterface != null }) return
         val snap = controller.snapshot.value
         val mode = snap.mode
         val needsFullRelay = mode != VodafoneGatewayMode.KILL_SWITCH &&
@@ -620,8 +641,8 @@ class NetworkMonitorVpnService : VpnService() {
             stopSelf()
             return
         }
-        synchronized(this) {
-            if (!serviceScope.isActive || tunInterface != null) {
+        synchronized(tunLock) {
+            if (callerJob?.isActive == false || !serviceScope.isActive || tunInterface != null) {
                 runCatching { pfd.close() }
                 return
             }
@@ -656,6 +677,7 @@ class NetworkMonitorVpnService : VpnService() {
             stopSelf()
             return
         }
+        TunnelRuntimeStats.beginSession()
         readerJob = serviceScope.launch {
             runTunLoop(pfd, cm)
         }
@@ -846,22 +868,28 @@ class NetworkMonitorVpnService : VpnService() {
     }
 
     private fun stopVpn() {
-        drainJob?.cancel()
-        drainJob = null
-        val relay = tunnelRelay
-        tunnelRelay = null
-        if (relay != null) {
-            val resetThread = Thread { runCatching { relay.resetAllFlows() } }.apply {
+        val (oldRelay, oldTun) = synchronized(tunLock) {
+            drainJob?.cancel()
+            drainJob = null
+            readerJob?.cancel()
+            readerJob = null
+            val relay = tunnelRelay
+            tunnelRelay = null
+            val tun = tunInterface
+            tunInterface = null
+            relay to tun
+        }
+        if (oldRelay != null) {
+            Thread {
+                runCatching { oldRelay.resetAllFlows() }
+                runCatching { oldRelay.stop() }
+            }.apply {
                 isDaemon = true
                 start()
             }
-            runCatching { resetThread.join(400) }
         }
-        readerJob?.cancel()
-        readerJob = null
-        runCatching { tunInterface?.close() }
-        tunInterface = null
-        relay?.stop()
+        runCatching { oldTun?.close() }
+        TunnelRuntimeStats.endSession()
         controller.setVpnRunning(false)
     }
 }

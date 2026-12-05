@@ -145,6 +145,24 @@ class AccountingDeduplicationAndCheckpointTests {
         val usb = identifier.identifyCurrentNetwork()!!
         assertEquals(ConnectionType.USB_TETHERED, identifier.currentSnapshot.value.connectionType)
         assertNotEquals(wifiWithVpn.fingerprintId, usb.fingerprintId)
+
+        // VPN with null underlying physical network classifies explicitly as VPN_ONLY
+        src.route = ResolvedRoute(
+            interfaceName = "tun0",
+            gatewayIp = null,
+            localIp = "10.255.0.2",
+            subnetCidr = "10.255.0.0/30",
+            isVpnActive = true,
+            isMetered = false,
+            isConstrained = false,
+            transportType = NetworkTransportType.OTHER,
+            ssid = null,
+            bssid = null,
+            physicalNetwork = null,
+        )
+        identifier.identifyCurrentNetwork()
+        assertEquals(ConnectionType.VPN_ONLY, identifier.currentSnapshot.value.connectionType)
+        assertTrue(identifier.currentSnapshot.value.isVpnActive)
     }
 
     @Test

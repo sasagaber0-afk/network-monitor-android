@@ -376,6 +376,9 @@ interface QuotaAlertStateDao {
 
     @Query("DELETE FROM quota_alert_states WHERE network_id = :networkId AND period_key = :periodKey")
     suspend fun clearPeriod(networkId: String, periodKey: String)
+
+    @Query("DELETE FROM quota_alert_states WHERE network_id = :networkId")
+    suspend fun clearAllForNetwork(networkId: String)
 }
 
 @Dao

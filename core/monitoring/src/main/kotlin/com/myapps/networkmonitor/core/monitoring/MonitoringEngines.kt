@@ -342,11 +342,13 @@ class AndroidRouteResolver @Inject constructor(
 
         var targetNetwork: Network = activeNetwork
         var targetCaps: NetworkCapabilities = activeCaps
+        var physicalNetwork: Network? = if (isVpnActive) null else activeNetwork
         if (isVpnActive) {
             val physical = selectBestPhysicalNetwork(connectivity)
             if (physical != null) {
                 targetNetwork = physical
                 targetCaps = runCatching { connectivity.getNetworkCapabilities(physical) }.getOrNull() ?: activeCaps
+                physicalNetwork = physical
             }
         }
 
@@ -394,7 +396,7 @@ class AndroidRouteResolver @Inject constructor(
             transportType = transport,
             ssid = ssid,
             bssid = bssid,
-            physicalNetwork = targetNetwork,
+            physicalNetwork = physicalNetwork,
             carrierName = carrierName,
             networkHandle = handle,
             nameUnavailableReason = reason,

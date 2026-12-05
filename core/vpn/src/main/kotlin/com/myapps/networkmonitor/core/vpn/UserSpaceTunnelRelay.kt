@@ -64,6 +64,10 @@ object TunnelRuntimeStats {
     }
 
     fun endSession() {
+        dlPayload.set(0L)
+        ulPayload.set(0L)
+        quicDrops.set(0L)
+        retransmits.set(0L)
         dlBps = 0L
         ulBps = 0L
         tcpOpen = 0

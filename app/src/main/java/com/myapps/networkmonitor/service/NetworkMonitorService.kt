@@ -48,6 +48,7 @@ import com.myapps.networkmonitor.core.model.QuotaPeriodType
 import com.myapps.networkmonitor.core.model.SpeedFormatter
 import com.myapps.networkmonitor.core.model.TickerDisplayStyle
 import com.myapps.networkmonitor.core.model.TrafficTick
+import com.myapps.networkmonitor.core.model.VisualAlertState
 import com.myapps.networkmonitor.core.model.VodafoneAccountState
 import com.myapps.networkmonitor.core.model.VodafoneGatewayMode
 import com.myapps.networkmonitor.core.model.VodafoneGuardEvaluator
@@ -128,6 +129,9 @@ class NetworkMonitorService : Service() {
     private var startupCheckpointPending: AccountingCheckpointEntity? = null
     private var lastObservedGatewayIp: String? = null
     private var lastObservedNetworkId: String? = null
+    private var wasDisconnected = false
+    private var lastOwnVpnRunning: Boolean? = null
+    private val lastQuotaSignatureByNet = mutableMapOf<String, String>()
     private val seededQuotaPeriodKeys = mutableSetOf<String>()
 
     @Volatile
@@ -154,13 +158,6 @@ class NetworkMonitorService : Service() {
         accumulator.start(serviceScope)
         registerSleepReceiver()
         serviceScope.launch {
-            runCatching {
-                runtimeHub.ensureLoaded()
-                vpnGuardController.hydrateFromRepositoryIfNeeded(repository)
-                startupCheckpointPending = repository.getAccountingCheckpoint()
-            }.onFailure { err ->
-                Log.e(TAG, "Initial state hydration failed: ${err.javaClass.simpleName}: ${err.message}")
-            }
             preferencesStore.preferencesFlow
                 .catch { err -> Log.w(TAG, "Preferences flow error: ${err.javaClass.simpleName}") }
                 .collect { prefs ->
@@ -242,6 +239,14 @@ class NetworkMonitorService : Service() {
                 .collect { sampleWakeSignal.trySend(Unit) }
         }
         monitorJob = serviceScope.launch {
+            // Hydrate runtime state, VPN rules, and checkpoint BEFORE Tick 1 to avoid startup checkpoint race
+            runCatching {
+                runtimeHub.ensureLoaded()
+                vpnGuardController.hydrateFromRepositoryIfNeeded(repository)
+                startupCheckpointPending = repository.getAccountingCheckpoint()
+            }.onFailure { err ->
+                Log.e(TAG, "Initial state hydration failed: ${err.javaClass.simpleName}: ${err.message}")
+            }
             while (isActive) {
                 runCatching { performSingleSampleTick() }
                 withTimeoutOrNull(computeAdaptiveDelayMs()) {
@@ -257,8 +262,17 @@ class NetworkMonitorService : Service() {
         val persistedBefore = rawIdentity?.let { repository.db.networkDao().getById(it.fingerprintId) }
         val vpnSnap = vpnGuardController.snapshot.value
         val ownVpnRunning = vpnSnap.isRunning
-        val ownVpnRx = TunnelRuntimeStats.dlPayload.get()
-        val ownVpnTx = TunnelRuntimeStats.ulPayload.get()
+        val ownVpnRx = if (ownVpnRunning) TunnelRuntimeStats.dlPayload.get() else 0L
+        val ownVpnTx = if (ownVpnRunning) TunnelRuntimeStats.ulPayload.get() else 0L
+
+        val handoverBeforeSample = rawIdentity != null &&
+            ((lastObservedNetworkId != null && lastObservedNetworkId != rawIdentity.fingerprintId) || wasDisconnected)
+        val vpnToggled = lastOwnVpnRunning != null && lastOwnVpnRunning != ownVpnRunning
+        if (rawIdentity == null || handoverBeforeSample || vpnToggled) {
+            trafficMonitor.resetBaseline()
+        }
+        lastOwnVpnRunning = ownVpnRunning
+
         val sample = trafficMonitor.sampleDetailed(
             route = route,
             ownVpnRunning = ownVpnRunning,
@@ -298,6 +312,7 @@ class NetworkMonitorService : Service() {
         val nowSec = nowMs / 1000L
 
         if (identity == null) {
+            wasDisconnected = true
             accumulator.setActiveNetwork(null)
             if (lastObservedNetworkId != null || lastObservedGatewayIp != null) {
                 clearStaleRouterState(newGatewayIp = null)
@@ -306,6 +321,7 @@ class NetworkMonitorService : Service() {
             }
             runtimeHub.refreshCycleUsageForNetwork(null, null)
         } else {
+            wasDisconnected = false
             if (lastObservedNetworkId != identity.fingerprintId || lastObservedGatewayIp != route?.gatewayIp) {
                 clearStaleRouterState(newGatewayIp = route?.gatewayIp)
                 lastObservedNetworkId = identity.fingerprintId
@@ -455,6 +471,12 @@ class NetworkMonitorService : Service() {
                 Triple(start, nextReset, "monthly_$start")
             }
             val seedKey = "${identity.fingerprintId}_$periodKey"
+            val qSig = "${quotaCfg.enabled}|${quotaCfg.quotaBytes}|${quotaCfg.periodType}|${quotaCfg.warningThresholdsPct}"
+            val prevSig = lastQuotaSignatureByNet.put(identity.fingerprintId, qSig)
+            if (prevSig != null && prevSig != qSig) {
+                quotaEvaluator.resetQuotaState(identity.fingerprintId)
+                seededQuotaPeriodKeys.removeAll { it.startsWith("${identity.fingerprintId}_") }
+            }
             if (seededQuotaPeriodKeys.add(seedKey)) {
                 val persistedThresholds = repository.getFiredQuotaThresholds(identity.fingerprintId, periodKey)
                 if (persistedThresholds.isNotEmpty()) {
@@ -509,7 +531,7 @@ class NetworkMonitorService : Service() {
                 liveApps = liveApps,
                 appRules = appRules,
                 vpnSnapshot = vpnGuardController.snapshot.value,
-                visualAlertState = evalRes?.visualState ?: s.visualAlertState,
+                visualAlertState = if (identity == null) VisualAlertState() else (evalRes?.visualState ?: s.visualAlertState),
                 hasUsageStatsPermission = perAppMonitor.hasUsageStatsPermission(),
                 hasNotificationsPermission = notifAllowed,
                 hasLocationPermission = locationAllowed,
@@ -577,6 +599,8 @@ class NetworkMonitorService : Service() {
                 routerStaticLeases = emptyList(),
                 routerSmsInbox = emptyList(),
                 routerPolicies = emptyList(),
+                routerDoHBlockActive = false,
+                routerPerDeviceBlocks = emptyList(),
                 routerCleanBrowsingResult = null,
                 routerActionMessage = null,
                 routerHasSavedPassword = hasPwd,

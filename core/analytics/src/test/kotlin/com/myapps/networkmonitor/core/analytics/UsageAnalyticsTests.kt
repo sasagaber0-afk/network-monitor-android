@@ -161,10 +161,18 @@ class UsageAnalyticsTests {
             // 2. Single Network Filter (Mobile Data only) -> zero from Home Wi-Fi
             val mobileToday = engine.queryReport(AnalyticsQuery(AnalyticsTimeRange.TODAY, networkId = "net_vodafone"), ramDeltas, nowSec, zone)
             assertEquals(2_500L, mobileToday.totalBytes)
+            assertEquals(ConnectionType.MOBILE_DATA, mobileToday.networkBreakdown.first().connectionType)
 
             // 3. ConnectionType Filter (MOBILE_DATA across All Networks)
             val mobileTypeToday = engine.queryReport(AnalyticsQuery(AnalyticsTimeRange.TODAY, connectionType = ConnectionType.MOBILE_DATA), ramDeltas, nowSec, zone)
             assertEquals(2_500L, mobileTypeToday.totalBytes)
+
+            // 4. Simulated >90d pruning: delete usage_hourly while preserving network_usage_daily -> ALL_TIME still reports unpruned daily totals & breakdown!
+            db.usageHourlyDao().pruneOlderThan(Long.MAX_VALUE)
+            val allTimeAfterPrune = engine.queryReport(AnalyticsQuery(AnalyticsTimeRange.ALL_TIME), emptyList(), nowSec, zone)
+            assertEquals(8_700L, allTimeAfterPrune.totalBytes) // 1200 + 5000 + 2500 (RAM deltas omitted here)
+            assertEquals(2, allTimeAfterPrune.networkBreakdown.size)
+            assertEquals(ConnectionType.MOBILE_DATA, allTimeAfterPrune.networkBreakdown.first { it.networkId == "net_vodafone" }.connectionType)
         } finally {
             db.close()
         }

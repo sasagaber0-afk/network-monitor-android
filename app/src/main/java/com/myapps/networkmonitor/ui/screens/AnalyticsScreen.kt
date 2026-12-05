@@ -191,7 +191,7 @@ private fun NetworkQuotaEditorCard(
     onSaveQuotaConfig: (NetworkQuotaConfig) -> Unit,
     onDeleteNetwork: (String) -> Unit,
 ) {
-    val existingCfg = remember(net.id, net.dailyQuotaBytes, net.monthlyQuotaBytes, net.quotaPeriod, net.quotaEnabled, net.quotaUnit, net.warningThresholdsCsv) {
+    val existingCfg = remember(net.id, net.dailyQuotaBytes, net.monthlyQuotaBytes, net.quotaPeriod, net.quotaEnabled, net.billingCycleDay, net.quotaUnit, net.warningThresholdsCsv) {
         net.toQuotaConfig()
     }
     var enabled by remember(net.id, existingCfg.enabled) { mutableStateOf(existingCfg.enabled) }
