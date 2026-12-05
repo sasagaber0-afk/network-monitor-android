@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.myapps.networkmonitor.core.database.NetworkDatabaseRepository
 import com.myapps.networkmonitor.core.model.AppRuleRecord
 import com.myapps.networkmonitor.core.model.VodafoneGatewayMode
 import dagger.Module
@@ -65,8 +66,30 @@ class VpnGuardController @Inject constructor(
     private val uidBytes = ConcurrentHashMap<Int, Pair<Long, Long>>()
     private val uidToPackageCache = ConcurrentHashMap<Int, String>()
     private var localProxyServer: LocalHttpProxyServer? = null
+    @Volatile
+    var isHydratedFromPersistence: Boolean = false
+        private set
+
+    suspend fun hydrateFromRepositoryIfNeeded(repository: NetworkDatabaseRepository) {
+        if (isHydratedFromPersistence) return
+        runCatching {
+            val rules = repository.getAppRules()
+            if (rules.isNotEmpty()) {
+                updateAppRules(rules)
+            }
+            val vfState = repository.loadVodafoneState()
+            if (vfState != null) {
+                setGuardMode(
+                    mode = vfState.gatewayConfig.mode,
+                    customBlockedDomains = vfState.gatewayConfig.customBlockedDomains,
+                )
+            }
+        }
+        isHydratedFromPersistence = true
+    }
 
     fun updateAppRules(rulesInput: List<AppRuleRecord>) {
+        isHydratedFromPersistence = true
         val oldLimitPackages = _snapshot.value.packageRateLimitsBps.keys
         val oldBlocked = _snapshot.value.blockedPackages
         rulesByPackage.clear()
@@ -131,6 +154,7 @@ class VpnGuardController @Inject constructor(
     }
 
     fun setGuardMode(mode: VodafoneGatewayMode, customBlockedDomains: List<String> = _snapshot.value.customBlockedDomains) {
+        isHydratedFromPersistence = true
         val prevMode = _snapshot.value.mode
         _snapshot.update { it.copy(mode = mode, customBlockedDomains = customBlockedDomains) }
         if (_snapshot.value.isRunning && prevMode != mode) {
@@ -408,6 +432,7 @@ class LocalHttpProxyServer(
 @InstallIn(SingletonComponent::class)
 interface VpnServiceEntryPoint {
     fun vpnGuardController(): VpnGuardController
+    fun repository(): NetworkDatabaseRepository
 }
 
 /**
@@ -441,6 +466,10 @@ class NetworkMonitorVpnService : VpnService() {
     private val controller: VpnGuardController by lazy {
         EntryPointAccessors.fromApplication(applicationContext, VpnServiceEntryPoint::class.java).vpnGuardController()
     }
+    private val repository: NetworkDatabaseRepository by lazy {
+        EntryPointAccessors.fromApplication(applicationContext, VpnServiceEntryPoint::class.java).repository()
+    }
+    private var startupJob: Job? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -449,22 +478,34 @@ class NetworkMonitorVpnService : VpnService() {
                 return START_STICKY
             }
             ACTION_STOP -> {
+                startupJob?.cancel()
                 stopVpn()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_RECONFIGURE -> {
+                startupJob?.cancel()
                 stopVpn()
-                startVpn()
+                launchStartVpn()
             }
             else -> {
                 drainJob?.cancel()
                 controller.updateTunnelStats(TunnelRuntimeStats.snapshot(), draining = false)
-                startVpn()
+                launchStartVpn()
             }
         }
         return START_STICKY
+    }
+
+    private fun launchStartVpn() {
+        val initialMode = controller.snapshot.value.mode
+        if (!promoteToForeground(initialMode)) return
+        startupJob?.cancel()
+        startupJob = serviceScope.launch {
+            controller.hydrateFromRepositoryIfNeeded(repository)
+            startVpn()
+        }
     }
 
     override fun onRevoke() {
@@ -475,6 +516,7 @@ class NetworkMonitorVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        startupJob?.cancel()
         stopVpn()
         serviceScope.cancel()
         super.onDestroy()
@@ -523,7 +565,8 @@ class NetworkMonitorVpnService : VpnService() {
             return
         }
 
-        if (!promoteToForeground(mode)) return
+        // Re-update foreground notification after hydrating persisted mode
+        promoteToForeground(mode)
 
         val builder = Builder()
             .setSession("NetworkMonitor Guard (${mode.wireValue})")
@@ -577,7 +620,13 @@ class NetworkMonitorVpnService : VpnService() {
             stopSelf()
             return
         }
-        tunInterface = pfd
+        synchronized(this) {
+            if (!serviceScope.isActive || tunInterface != null) {
+                runCatching { pfd.close() }
+                return
+            }
+            tunInterface = pfd
+        }
         controller.setVpnRunning(true)
 
         if (needsFullRelay) {
@@ -593,6 +642,7 @@ class NetworkMonitorVpnService : VpnService() {
                 },
                 onStatsPublished = { stats -> controller.updateTunnelStats(stats) },
                 onDomainTraffic = { domain, bytes, blocked -> controller.recordDomainTraffic(domain, bytes, blocked) },
+                onUidTraffic = { uid, rx, tx -> controller.recordUidPacket(uid, rx, tx) },
             )
             tunnelRelay = relay
             relay.start()

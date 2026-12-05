@@ -18,38 +18,55 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.glance.appwidget.updateAll
+import androidx.hilt.work.HiltWorker
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
 import com.myapps.networkmonitor.MainActivity
 import com.myapps.networkmonitor.NetworkMonitorApplication
 import com.myapps.networkmonitor.R
 import com.myapps.networkmonitor.core.companion.VodafoneCompanionSyncClient
 import com.myapps.networkmonitor.core.companion.VodafoneTelegramCommand
+import com.myapps.networkmonitor.core.database.AccountingCheckpointEntity
 import com.myapps.networkmonitor.core.database.FlushTrigger
 import com.myapps.networkmonitor.core.database.NetworkDatabaseRepository
 import com.myapps.networkmonitor.core.database.PreferencesStore
 import com.myapps.networkmonitor.core.database.UsageAccumulator
+import com.myapps.networkmonitor.core.database.toQuotaConfig
 import com.myapps.networkmonitor.core.model.AppQuotaAction
 import com.myapps.networkmonitor.core.model.BillingCycleCalculator
 import com.myapps.networkmonitor.core.model.HotspotConfidence
 import com.myapps.networkmonitor.core.model.MenuBarContentMode
 import com.myapps.networkmonitor.core.model.NetworkIdentity
+import com.myapps.networkmonitor.core.model.NetworkQuotaConfig
+import com.myapps.networkmonitor.core.model.NetworkSnapshot
 import com.myapps.networkmonitor.core.model.NetworkTransportType
 import com.myapps.networkmonitor.core.model.QuotaAlertEvaluator
+import com.myapps.networkmonitor.core.model.QuotaPeriodType
 import com.myapps.networkmonitor.core.model.SpeedFormatter
 import com.myapps.networkmonitor.core.model.TickerDisplayStyle
+import com.myapps.networkmonitor.core.model.TrafficTick
 import com.myapps.networkmonitor.core.model.VodafoneAccountState
 import com.myapps.networkmonitor.core.model.VodafoneGatewayMode
 import com.myapps.networkmonitor.core.model.VodafoneGuardEvaluator
 import com.myapps.networkmonitor.core.monitoring.AndroidNetworkIdentifier
 import com.myapps.networkmonitor.core.monitoring.AndroidPerAppTrafficMonitor
 import com.myapps.networkmonitor.core.monitoring.AndroidRouteResolver
-import com.myapps.networkmonitor.core.monitoring.AppQuotaEvaluator
 import com.myapps.networkmonitor.core.monitoring.AndroidTrafficMonitor
+import com.myapps.networkmonitor.core.monitoring.AppQuotaEvaluator
 import com.myapps.networkmonitor.core.monitoring.UPnPRouterTrafficProbe
 import com.myapps.networkmonitor.core.network.NetworkDiagnosticsEngine
-import com.myapps.networkmonitor.core.router.HuaweiHiLinkClient
+import com.myapps.networkmonitor.core.router.RouterProviderRegistry
+import com.myapps.networkmonitor.core.security.SecretVault
+import com.myapps.networkmonitor.core.security.TinkSecretVault
 import com.myapps.networkmonitor.core.vodafone.VodafoneQuotaSyncEngine
+import com.myapps.networkmonitor.core.vpn.TunnelRuntimeStats
 import com.myapps.networkmonitor.core.vpn.VpnGuardController
 import com.myapps.networkmonitor.widget.VodafoneGlanceWidget
+import dagger.assisted.Assisted
+import dagger.assisted.AssistedInject
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -64,6 +81,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.time.LocalDate
+import java.time.ZoneId
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -77,10 +96,12 @@ class NetworkMonitorService : Service() {
     @Inject lateinit var perAppMonitor: AndroidPerAppTrafficMonitor
     @Inject lateinit var upnpProbe: UPnPRouterTrafficProbe
     @Inject lateinit var diagnosticsEngine: NetworkDiagnosticsEngine
-    @Inject lateinit var hiLinkClient: HuaweiHiLinkClient
+    @Inject lateinit var routerProviderRegistry: RouterProviderRegistry
     @Inject lateinit var vodafoneSyncEngine: VodafoneQuotaSyncEngine
     @Inject lateinit var companionClient: VodafoneCompanionSyncClient
     @Inject lateinit var vpnGuardController: VpnGuardController
+    @Inject lateinit var accumulator: UsageAccumulator
+    @Inject lateinit var secretVault: SecretVault
 
     private val coroutineErrorHandler = CoroutineExceptionHandler { _, err ->
         Log.e(TAG, "Uncaught service coroutine exception: ${err.javaClass.simpleName}: ${err.message}")
@@ -88,7 +109,6 @@ class NetworkMonitorService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + coroutineErrorHandler)
     private val quotaEvaluator = QuotaAlertEvaluator()
     private val appQuotaEvaluator by lazy { AppQuotaEvaluator(applicationContext) }
-    private lateinit var accumulator: UsageAccumulator
     private var monitorJob: Job? = null
     private val sampleWakeSignal = Channel<Unit>(Channel.CONFLATED)
     private var connectivityObserverJob: Job? = null
@@ -104,6 +124,12 @@ class NetworkMonitorService : Service() {
     private var lastTelegramPollEpochSec = 0L
     private var lastUpnpPollEpochSec = 0L
     private var lastWidgetUpdateEpochSec = 0L
+    private var lastCheckpointSaveEpochSec = 0L
+    private var startupCheckpointPending: AccountingCheckpointEntity? = null
+    private var lastObservedGatewayIp: String? = null
+    private var lastObservedNetworkId: String? = null
+    private val seededQuotaPeriodKeys = mutableSetOf<String>()
+
     @Volatile
     private var hotSpotBurnSinceVodafoneSync = 0L
     @Volatile
@@ -125,18 +151,14 @@ class NetworkMonitorService : Service() {
             return
         }
         foregroundDisallowed = false
-        accumulator = UsageAccumulator(
-            onEnsureNetwork = { net -> repository.ensureNetwork(net) },
-            onFlushBuckets = { buckets -> repository.flushHourlyBuckets(buckets) },
-            onLoadLifetimeBytes = { netId ->
-                val sum = repository.db.usageHourlyDao().sumSince(netId, 0L)
-                sum.totalIn to sum.totalOut
-            },
-        )
         accumulator.start(serviceScope)
         registerSleepReceiver()
         serviceScope.launch {
-            runCatching { runtimeHub.ensureLoaded() }.onFailure { err ->
+            runCatching {
+                runtimeHub.ensureLoaded()
+                vpnGuardController.hydrateFromRepositoryIfNeeded(repository)
+                startupCheckpointPending = repository.getAccountingCheckpoint()
+            }.onFailure { err ->
                 Log.e(TAG, "Initial state hydration failed: ${err.javaClass.simpleName}: ${err.message}")
             }
             preferencesStore.preferencesFlow
@@ -173,10 +195,10 @@ class NetworkMonitorService : Service() {
     override fun onDestroy() {
         runtimeHub.updateState { it.copy(isServiceRunning = false) }
         runCatching { unregisterReceiver(sleepFlushReceiver) }
+        runCatching { routeResolver.unregisterCallbacks() }
         monitorJob?.cancel()
-        val acc = if (::accumulator.isInitialized) accumulator else null
-        if (acc != null) {
-            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { runCatching { acc.stop() } }
+        if (::accumulator.isInitialized) {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { runCatching { accumulator.stop() } }
         }
         serviceScope.cancel()
         super.onDestroy()
@@ -233,45 +255,144 @@ class NetworkMonitorService : Service() {
         val route = routeResolver.resolveCurrentRoute()
         val rawIdentity = networkIdentifier.identifyCurrentNetwork()
         val persistedBefore = rawIdentity?.let { repository.db.networkDao().getById(it.fingerprintId) }
+        val vpnSnap = vpnGuardController.snapshot.value
+        val ownVpnRunning = vpnSnap.isRunning
+        val ownVpnRx = TunnelRuntimeStats.dlPayload.get()
+        val ownVpnTx = TunnelRuntimeStats.ulPayload.get()
+        val sample = trafficMonitor.sampleDetailed(
+            route = route,
+            ownVpnRunning = ownVpnRunning,
+            ownVpnRxBytes = ownVpnRx,
+            ownVpnTxBytes = ownVpnTx,
+        )
+
         val identity = if (
             rawIdentity != null &&
-            (persistedBefore?.userOverrideHotspot != null || persistedBefore?.userFriendlyName != null)
+            (persistedBefore?.userOverrideHotspot != null ||
+                persistedBefore?.userFriendlyName != null ||
+                sample != null)
         ) {
             networkIdentifier.identifyCurrentNetwork(
-                userOverrideHotspot = persistedBefore.userOverrideHotspot,
-                userFriendlyName = persistedBefore.userFriendlyName,
+                userOverrideHotspot = persistedBefore?.userOverrideHotspot,
+                userFriendlyName = persistedBefore?.userFriendlyName,
+                measurementSource = sample?.measurementSource ?: rawIdentity.measurementSource,
+                measurementQuality = sample?.measurementQuality ?: rawIdentity.measurementQuality,
             )?.takeIf { it.fingerprintId == rawIdentity.fingerprintId } ?: rawIdentity.copy(
-                isHotspot = persistedBefore.userOverrideHotspot ?: rawIdentity.isHotspot,
-                confidence = if (persistedBefore.userOverrideHotspot != null) {
+                isHotspot = persistedBefore?.userOverrideHotspot ?: rawIdentity.isHotspot,
+                confidence = if (persistedBefore?.userOverrideHotspot != null) {
                     HotspotConfidence.USER_OVERRIDDEN
                 } else {
                     rawIdentity.confidence
                 },
-                userFriendlyName = persistedBefore.userFriendlyName,
-                userOverrideHotspot = persistedBefore.userOverrideHotspot,
+                userFriendlyName = persistedBefore?.userFriendlyName,
+                userOverrideHotspot = persistedBefore?.userOverrideHotspot,
+                measurementSource = sample?.measurementSource ?: rawIdentity.measurementSource,
+                measurementQuality = sample?.measurementQuality ?: rawIdentity.measurementQuality,
             )
         } else {
             rawIdentity
         }
-        val tick = trafficMonitor.sample(route)
+        val snapshot = networkIdentifier.currentSnapshot.value
 
-        if (identity != null) {
+        val nowMs = System.currentTimeMillis()
+        val nowSec = nowMs / 1000L
+
+        if (identity == null) {
+            accumulator.setActiveNetwork(null)
+            if (lastObservedNetworkId != null || lastObservedGatewayIp != null) {
+                clearStaleRouterState(newGatewayIp = null)
+                lastObservedNetworkId = null
+                lastObservedGatewayIp = null
+            }
+            runtimeHub.refreshCycleUsageForNetwork(null, null)
+        } else {
+            if (lastObservedNetworkId != identity.fingerprintId || lastObservedGatewayIp != route?.gatewayIp) {
+                clearStaleRouterState(newGatewayIp = route?.gatewayIp)
+                lastObservedNetworkId = identity.fingerprintId
+                lastObservedGatewayIp = route?.gatewayIp
+            }
             accumulator.setActiveNetwork(identity)
-            if (tick != null) {
-                accumulator.record(tick)
-                if (identity.isHotspot || runtimeHub.uiState.value.vpnSnapshot.isRunning) {
-                    hotSpotBurnSinceVodafoneSync += tick.bytesInDelta + tick.bytesOutDelta
+
+            // Recover bounded same-boot traffic across short process restarts once per service boot
+            val pendingCp = startupCheckpointPending
+            if (pendingCp != null && sample != null) {
+                startupCheckpointPending = null
+                val recovered = AndroidTrafficMonitor.computeRecoverableSameBootGap(
+                    checkpoint = pendingCp,
+                    activeNetworkId = identity.fingerprintId,
+                    activeInterfaceName = identity.interfaceName,
+                    currentBootIdMs = trafficMonitor.currentBootIdMs(),
+                    currentRawRx = sample.rawRxBytes,
+                    currentRawTx = sample.rawTxBytes,
+                    currentVpnRx = sample.vpnOverlapRxBytes,
+                    currentVpnTx = sample.vpnOverlapTxBytes,
+                    nowEpochSec = nowSec,
+                )
+                if (recovered != null && (recovered.first > 0L || recovered.second > 0L)) {
+                    accumulator.record(
+                        TrafficTick(
+                            interfaceName = identity.interfaceName,
+                            bytesInDelta = recovered.first,
+                            bytesOutDelta = recovered.second,
+                            bytesInPerSec = 0.0,
+                            bytesOutPerSec = 0.0,
+                            isGapFill = true,
+                            timestampEpochMs = nowMs,
+                        )
+                    )
+                }
+            } else if (sample != null) {
+                startupCheckpointPending = null
+            }
+
+            if (sample != null) {
+                accumulator.record(sample.tick)
+                if (identity.isHotspot || vpnSnap.isRunning) {
+                    hotSpotBurnSinceVodafoneSync += sample.tick.bytesInDelta + sample.tick.bytesOutDelta
+                }
+                if (nowSec - lastCheckpointSaveEpochSec >= 5L) {
+                    lastCheckpointSaveEpochSec = nowSec
+                    repository.saveAccountingCheckpoint(
+                        AccountingCheckpointEntity(
+                            scopeKey = "device_primary",
+                            networkId = identity.fingerprintId,
+                            connectionType = identity.connectionType.wireValue,
+                            interfaceName = identity.interfaceName,
+                            bootIdMs = trafficMonitor.currentBootIdMs(),
+                            lastRawRx = sample.rawRxBytes,
+                            lastRawTx = sample.rawTxBytes,
+                            lastVpnRx = sample.vpnOverlapRxBytes,
+                            lastVpnTx = sample.vpnOverlapTxBytes,
+                            measurementSource = sample.measurementSource.wireValue,
+                            lastSampleEpoch = nowSec,
+                            updatedAt = nowSec,
+                        )
+                    )
                 }
             }
         }
 
         val netEntity = identity?.let { repository.db.networkDao().getById(it.fingerprintId) }
         if (identity != null) {
-            runtimeHub.refreshCycleUsageForNetwork(identity.fingerprintId, netEntity)
+            runtimeHub.refreshCycleUsageForNetwork(
+                netId = identity.fingerprintId,
+                netEntity = netEntity,
+                measurementQuality = identity.measurementQuality,
+            )
         }
 
-        val vpnSnap = vpnGuardController.snapshot.value
-        val appRules = runtimeHub.uiState.value.appRules
+        var appRules = runtimeHub.uiState.value.appRules
+        val resetAppIds = appQuotaEvaluator.appsToUnblockOnPeriodRollover(appRules, nowMs)
+        if (resetAppIds.isNotEmpty()) {
+            for (pkg in resetAppIds) {
+                appRules.firstOrNull { it.appId == pkg }?.let { r ->
+                    repository.saveAppRule(r.copy(hotspotShieldBlocked = false))
+                }
+            }
+            appRules = repository.getAppRules()
+            vpnGuardController.updateAppRules(appRules)
+        }
+
         val liveApps = perAppMonitor.sampleLiveApps(
             isCellular = identity?.transportType == NetworkTransportType.CELLULAR,
             pausedPackages = appRules.filter { it.hotspotShieldBlocked }.map { it.appId }.toSet(),
@@ -280,10 +401,8 @@ class NetworkMonitorService : Service() {
         )
 
         val curState = runtimeHub.uiState.value
-        val dlBps = tick?.bytesInPerSec ?: 0.0
-        val ulBps = tick?.bytesOutPerSec ?: 0.0
-        val nowMs = System.currentTimeMillis()
-        val nowSec = nowMs / 1000L
+        val dlBps = sample?.tick?.bytesInPerSec ?: 0.0
+        val ulBps = sample?.tick?.bytesOutPerSec ?: 0.0
         val nextHistory = (curState.speedHistory + SpeedHistorySample(dlBps, ulBps, nowMs)).takeLast(60)
 
         val (_, appEvents) = appQuotaEvaluator.evaluateIfDue(
@@ -316,35 +435,68 @@ class NetworkMonitorService : Service() {
             }
         }
         if (rulesModified) {
-            val updatedRules = repository.getAppRules()
-            vpnGuardController.updateAppRules(updatedRules)
-            runtimeHub.updateState { it.copy(appRules = updatedRules, vpnSnapshot = vpnGuardController.snapshot.value) }
+            appRules = repository.getAppRules()
+            vpnGuardController.updateAppRules(appRules)
         }
 
-        // Evaluate Quota & Hotspot Surge alerts with exact billing cycle start
+        // Evaluate Quota & Hotspot Surge alerts with exact daily or billing cycle period + persisted dedup
         val notifAllowed = hasPostNotificationsPermission()
         val locationAllowed = hasLocationOrNearbyWifiPermission()
         val topApp = liveApps.firstOrNull()
-        val evalRes = identity?.let { id ->
-            val bDay = netEntity?.billingCycleDay ?: 1
-            val cycleStartSec = BillingCycleCalculator.cycleStartEpochSec(nowSec, bDay)
-            val resetSec = BillingCycleCalculator.nextResetEpochSec(nowSec, bDay)
-            quotaEvaluator.evaluate(
-                networkId = id.fingerprintId,
-                networkName = id.resolvedDisplayName(),
-                isHotspot = id.isHotspot,
-                cycleUsedBytes = curState.cycleUsedBytes,
-                monthlyQuotaBytes = netEntity?.monthlyQuotaBytes,
-                cycleStartEpochSec = cycleStartSec,
+        val quotaCfg = netEntity?.toQuotaConfig() ?: identity?.let { NetworkQuotaConfig(it.fingerprintId) }
+        val evalRes = if (identity != null && quotaCfg != null) {
+            val (periodStartSec, resetSec, periodKey) = if (quotaCfg.periodType == QuotaPeriodType.DAILY) {
+                val todayLocal = LocalDate.now()
+                val start = todayLocal.atStartOfDay(ZoneId.systemDefault()).toEpochSecond()
+                val nextDay = todayLocal.plusDays(1).atStartOfDay(ZoneId.systemDefault()).toEpochSecond()
+                Triple(start, nextDay, "daily_$todayLocal")
+            } else {
+                val bDay = quotaCfg.billingCycleDay
+                val start = BillingCycleCalculator.cycleStartEpochSec(nowSec, bDay)
+                val nextReset = BillingCycleCalculator.nextResetEpochSec(nowSec, bDay)
+                Triple(start, nextReset, "monthly_$start")
+            }
+            val seedKey = "${identity.fingerprintId}_$periodKey"
+            if (seededQuotaPeriodKeys.add(seedKey)) {
+                val persistedThresholds = repository.getFiredQuotaThresholds(identity.fingerprintId, periodKey)
+                if (persistedThresholds.isNotEmpty()) {
+                    quotaEvaluator.seedFiredThresholds(identity.fingerprintId, periodKey, persistedThresholds)
+                }
+            }
+            val periodUsedBytes = if (quotaCfg.periodType == QuotaPeriodType.DAILY) {
+                curState.todayBytesIn + curState.todayBytesOut
+            } else {
+                curState.cycleUsedBytes
+            }
+            val effectiveLimit = quotaCfg.quotaBytes?.takeIf { quotaCfg.enabled && it > 0L }
+            val result = quotaEvaluator.evaluate(
+                networkId = identity.fingerprintId,
+                networkName = identity.resolvedDisplayName(),
+                isHotspot = identity.isHotspot,
+                cycleUsedBytes = periodUsedBytes,
+                monthlyQuotaBytes = effectiveLimit,
+                cycleStartEpochSec = periodStartSec,
                 nextResetEpochSec = resetSec,
-                tickBytesDelta = tick?.let { it.bytesInDelta + it.bytesOutDelta } ?: 0L,
+                tickBytesDelta = sample?.tick?.let { it.bytesInDelta + it.bytesOutDelta } ?: 0L,
                 tickRateBps = dlBps + ulBps,
                 culpritAppId = topApp?.appId,
                 culpritDisplayName = topApp?.displayName,
                 notificationsAllowed = notifAllowed,
                 nowEpochSec = nowSec,
+                warningThresholdsPct = quotaCfg.warningThresholdsPct,
+                periodType = quotaCfg.periodType,
+                periodKey = periodKey,
             )
+            result.emittedAlerts.forEach { ev ->
+                if (ev.threshold in 1..100) {
+                    repository.recordFiredQuotaThreshold(identity.fingerprintId, periodKey, ev.threshold, nowSec)
+                }
+            }
+            result
+        } else {
+            null
         }
+
         evalRes?.emittedAlerts?.forEach {
             fireAlertNotification(NetworkMonitorApplication.CHANNEL_QUOTA_ALERTS, it.id.hashCode(), it.title, it.body)
         }
@@ -352,11 +504,13 @@ class NetworkMonitorService : Service() {
         runtimeHub.updateState { s ->
             s.copy(
                 activeNetwork = identity,
+                networkSnapshot = snapshot,
                 currentDownloadBps = dlBps,
                 currentUploadBps = ulBps,
                 speedHistory = nextHistory,
                 liveApps = liveApps,
-                vpnSnapshot = vpnSnap,
+                appRules = appRules,
+                vpnSnapshot = vpnGuardController.snapshot.value,
                 visualAlertState = evalRes?.visualState ?: s.visualAlertState,
                 hasUsageStatsPermission = perAppMonitor.hasUsageStatsPermission(),
                 hasNotificationsPermission = notifAllowed,
@@ -388,17 +542,47 @@ class NetworkMonitorService : Service() {
         ) {
             lastRouterPollEpochSec = nowSec
             routerPollJob = serviceScope.launch {
-                val rSnap = runCatching { hiLinkClient.fetchTelemetry(routeGatewayIp, wifiNetwork = wifiNet) }.getOrNull()
-                if (rSnap != null) runtimeHub.updateState { it.copy(routerSnapshot = rSnap) }
+                val info = runCatching {
+                    routerProviderRegistry.fetchRouterInfo(gatewayIp = routeGatewayIp, wifiNetwork = wifiNet)
+                }.getOrNull()
+                if (info != null && routeGatewayIp == lastObservedGatewayIp) {
+                    runtimeHub.updateState {
+                        it.copy(
+                            genericRouterInfo = info,
+                            routerSnapshot = info.rawTelemetry,
+                        )
+                    }
+                }
             }
         }
 
         evaluateAndDispatchVodafoneGuard(nowSec, identity?.isHotspot == true)
 
-        updateTickerNotification(identity, dlBps, ulBps)
+        updateTickerNotification(identity, snapshot, dlBps, ulBps)
         if (nowSec - lastWidgetUpdateEpochSec >= 30L) {
             lastWidgetUpdateEpochSec = nowSec
             serviceScope.launch { runCatching { VodafoneGlanceWidget().updateAll(applicationContext) } }
+        }
+    }
+
+    private fun clearStaleRouterState(newGatewayIp: String?) {
+        val hasPwd = newGatewayIp?.let { gw ->
+            runCatching { !secretVault.getSecret(TinkSecretVault.routerPasswordKey(gw)).isNullOrEmpty() }.getOrDefault(false)
+        } ?: false
+        runtimeHub.updateState {
+            it.copy(
+                genericRouterInfo = null,
+                routerSnapshot = null,
+                routerBlockedWebsites = emptyList(),
+                routerNetMode = null,
+                routerTimeRules = emptyList(),
+                routerStaticLeases = emptyList(),
+                routerSmsInbox = emptyList(),
+                routerPolicies = emptyList(),
+                routerCleanBrowsingResult = null,
+                routerActionMessage = null,
+                routerHasSavedPassword = hasPwd,
+            )
         }
     }
 
@@ -445,7 +629,6 @@ class NetworkMonitorService : Service() {
                     runtimeHub.uiState.value.vodafoneState.gatewayConfig.customBlockedDomains,
                 )
             }
-            // Re-read freshest state so KILL_SWITCH or UI edits are never clobbered
             val freshest = runtimeHub.uiState.value.vodafoneState
             runtimeHub.persistVodafoneState(freshest.copy(trackerState = guardResult.updatedTracker))
         }
@@ -546,9 +729,14 @@ class NetworkMonitorService : Service() {
         return if (pm?.isInteractive != false) 3_000L else 10_000L
     }
 
-    private fun updateTickerNotification(identity: NetworkIdentity?, dlBps: Double, ulBps: Double) {
+    private fun updateTickerNotification(
+        identity: NetworkIdentity?,
+        snapshot: NetworkSnapshot?,
+        dlBps: Double,
+        ulBps: Double,
+    ) {
         val cur = runtimeHub.uiState.value
-        val netLabel = identity?.resolvedDisplayName() ?: "Offline"
+        val netLabel = identity?.resolvedDisplayName() ?: snapshot?.displayName ?: "Disconnected"
         val vfLabel = cur.vodafoneEffectiveDataBytes?.let { " • VF ${SpeedFormatter.formatDataVolume(it)}" }.orEmpty()
         val cycleLabel = SpeedFormatter.formatDataVolume(cur.cycleUsedBytes)
         val subtitle = "$netLabel • Cycle $cycleLabel$vfLabel"
@@ -639,6 +827,21 @@ class NetworkMonitorService : Service() {
     }
 }
 
+@HiltWorker
+class BootRecoveryWorker @AssistedInject constructor(
+    @Assisted appContext: Context,
+    @Assisted params: WorkerParameters,
+) : CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result {
+        val svc = Intent(applicationContext, NetworkMonitorService::class.java).apply {
+            action = NetworkMonitorService.ACTION_START
+        }
+        val started = runCatching { ContextCompat.startForegroundService(applicationContext, svc) }.isSuccess
+        runCatching { VodafoneGlanceWidget().updateAll(applicationContext) }
+        return if (started) Result.success() else Result.success()
+    }
+}
+
 class BootCompletedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action !in setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED)) return
@@ -652,10 +855,20 @@ class BootCompletedReceiver : BroadcastReceiver() {
                     val svc = Intent(context, NetworkMonitorService::class.java).apply {
                         action = NetworkMonitorService.ACTION_START
                     }
-                    runCatching {
+                    val started = runCatching {
                         ContextCompat.startForegroundService(context, svc)
                     }.onFailure { err ->
-                        Log.w("NetworkMonitorBoot", "Boot FGS start skipped: ${err.javaClass.simpleName}: ${err.message}")
+                        Log.w("NetworkMonitorBoot", "Boot FGS start disallowed; queuing WorkManager recovery: ${err.javaClass.simpleName}")
+                    }.isSuccess
+                    if (!started) {
+                        runCatching {
+                            val req = OneTimeWorkRequestBuilder<BootRecoveryWorker>().build()
+                            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                                "nm_boot_recovery",
+                                ExistingWorkPolicy.REPLACE,
+                                req,
+                            )
+                        }
                     }
                 }
             } finally {

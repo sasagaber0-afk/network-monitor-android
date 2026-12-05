@@ -1097,4 +1097,23 @@ object RouterModule {
         udpDnsResolver: UdpDnsResolver,
         secretVault: SecretVault,
     ): HuaweiHiLinkClient = HuaweiHiLinkClient(httpFactory, udpDnsResolver, secretVault)
+
+    @Provides
+    @Singleton
+    fun provideHuaweiHiLinkRouterAdapter(
+        hiLinkClient: HuaweiHiLinkClient,
+    ): HuaweiHiLinkRouterAdapter = HuaweiHiLinkRouterAdapter(hiLinkClient)
+
+    @Provides
+    @Singleton
+    fun provideGenericGatewayRouterAdapter(
+        httpFactory: DirectHttpClientFactory,
+    ): GenericGatewayRouterAdapter = GenericGatewayRouterAdapter(httpFactory)
+
+    @Provides
+    @Singleton
+    fun provideRouterProviderRegistry(
+        huaweiAdapter: HuaweiHiLinkRouterAdapter,
+        genericAdapter: GenericGatewayRouterAdapter,
+    ): RouterProviderRegistry = RouterProviderRegistry(huaweiAdapter, genericAdapter)
 }

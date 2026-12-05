@@ -28,8 +28,10 @@
 }
 -keep class com.myapps.networkmonitor.core.analytics.DatabasePruneWorker { *; }
 -keep class com.myapps.networkmonitor.core.updater.UpdateCheckWorker { *; }
+-keep class com.myapps.networkmonitor.service.BootRecoveryWorker { *; }
 -keep class com.myapps.networkmonitor.core.analytics.DatabasePruneWorker_AssistedFactory { *; }
 -keep class com.myapps.networkmonitor.core.updater.UpdateCheckWorker_AssistedFactory { *; }
+-keep class com.myapps.networkmonitor.service.BootRecoveryWorker_AssistedFactory { *; }
 
 # WebView JS Capture Bridge
 -keepclassmembers class * {

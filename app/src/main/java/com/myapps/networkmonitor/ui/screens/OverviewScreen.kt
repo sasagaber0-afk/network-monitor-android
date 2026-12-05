@@ -6,6 +6,8 @@ import android.provider.Settings
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -27,11 +29,16 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.myapps.networkmonitor.R
+import com.myapps.networkmonitor.core.model.HotspotHostState
+import com.myapps.networkmonitor.core.model.MeasurementQuality
 import com.myapps.networkmonitor.core.model.NetworkDisplayNameResolver
 import com.myapps.networkmonitor.core.model.NetworkNameAvailabilityReason
+import com.myapps.networkmonitor.core.model.QuotaPeriodType
 import com.myapps.networkmonitor.core.model.SpeedFormatter
 import com.myapps.networkmonitor.core.model.StatusTint
 import com.myapps.networkmonitor.service.DashboardUiState
@@ -42,6 +49,7 @@ import com.myapps.networkmonitor.ui.theme.EmeraldGreen
 import com.myapps.networkmonitor.ui.theme.TabularNumberStyle
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun OverviewScreen(
     state: DashboardUiState,
@@ -53,8 +61,11 @@ fun OverviewScreen(
     onOpenUserGuide: () -> Unit = {},
 ) {
     val unit = state.preferences.speedDisplayUnit
+    val isAr = state.preferences.appLanguage == "ar"
     val net = state.activeNetwork
+    val snap = state.networkSnapshot
     val context = LocalContext.current
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -147,10 +158,49 @@ fun OverviewScreen(
         item {
             Card {
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Active Network & Quota", style = MaterialTheme.typography.titleMedium)
-                    val networkDisplay = net?.resolvedDisplayName() ?: "Disconnected"
-                    Text("Network: $networkDisplay (${net?.transportType?.name ?: "—"})")
-                    Text("Gateway: ${net?.gatewayIp ?: "—"} • Subnet: ${net?.subnetCidr ?: "—"}")
+                    Text(stringResource(R.string.overview_active_network_title), style = MaterialTheme.typography.titleMedium)
+                    val networkDisplay = net?.resolvedDisplayName()
+                        ?: snap?.displayName
+                        ?: stringResource(R.string.overview_disconnected)
+                    val connType = snap?.connectionType ?: net?.connectionType
+                    val connLabel = connType?.let { if (isAr) it.displayLabelAr else it.displayLabelEn }
+                        ?: stringResource(R.string.overview_disconnected)
+                    Text("$networkDisplay ($connLabel)", fontWeight = FontWeight.SemiBold)
+                    Text("Gateway: ${net?.gatewayIp ?: snap?.gatewayIp ?: "—"} • Subnet: ${net?.subnetCidr ?: snap?.subnetCidr ?: "—"}")
+
+                    val quality = snap?.measurementQuality ?: net?.measurementQuality ?: MeasurementQuality.UNAVAILABLE
+                    val qualityLabel = when (quality) {
+                        MeasurementQuality.MEASURED -> stringResource(R.string.quality_measured)
+                        MeasurementQuality.ESTIMATED -> stringResource(R.string.quality_estimated)
+                        MeasurementQuality.PERMISSION_RESTRICTED -> stringResource(R.string.quality_permission_restricted)
+                        MeasurementQuality.UNSUPPORTED -> stringResource(R.string.quality_unsupported)
+                        MeasurementQuality.UNAVAILABLE -> stringResource(R.string.quality_unavailable)
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        AssistChip(onClick = {}, label = { Text(connLabel) })
+                        if (snap?.isVpnActive == true || net?.isVpnActive == true) {
+                            AssistChip(onClick = {}, label = { Text(stringResource(R.string.overview_vpn_overlay_badge)) })
+                        }
+                        if (snap?.isRoaming == true || net?.isRoaming == true) {
+                            AssistChip(onClick = {}, label = { Text(stringResource(R.string.overview_roaming_badge)) })
+                        }
+                        if (snap?.isValidated == true || net?.isValidated == true) {
+                            AssistChip(onClick = {}, label = { Text(stringResource(R.string.overview_validated_badge)) })
+                        }
+                        if (snap?.isMetered == true || net?.isMetered == true) {
+                            AssistChip(onClick = {}, label = { Text(stringResource(R.string.overview_metered_badge)) })
+                        }
+                        AssistChip(onClick = {}, label = { Text(qualityLabel) })
+                    }
+
+                    if ((snap?.hotspotHostState ?: net?.hotspotHostState) == HotspotHostState.ACTIVE) {
+                        Text(
+                            text = stringResource(R.string.overview_hotspot_host_notice),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AmberWarning,
+                        )
+                    }
+
                     if (net != null) {
                         val hint = NetworkDisplayNameResolver.unavailabilityHint(net.nameUnavailableReason, Build.VERSION.SDK_INT)
                         if (hint != null) {
@@ -174,18 +224,45 @@ fun OverviewScreen(
                         }
                     }
                     Text("Today: ↓ ${SpeedFormatter.formatDataVolume(state.todayBytesIn)}  ↑ ${SpeedFormatter.formatDataVolume(state.todayBytesOut)}")
-                    Text("Cycle Used: ${SpeedFormatter.formatDataVolume(state.cycleUsedBytes)}" +
-                        (state.cycleQuotaLimitBytes?.let { " / ${SpeedFormatter.formatDataVolume(it)}" } ?: ""))
-                    state.cycleQuotaLimitBytes?.takeIf { it > 0L }?.let { lim ->
-                        val frac = (state.cycleUsedBytes.toFloat() / lim.toFloat()).coerceIn(0f, 1f)
+                    Text(
+                        "Cycle Used: ${SpeedFormatter.formatDataVolume(state.cycleUsedBytes)}" +
+                            (state.cycleQuotaLimitBytes?.let { " / ${SpeedFormatter.formatDataVolume(it)}" } ?: ""),
+                    )
+
+                    val qStatus = state.activeQuotaStatus
+                    if (qStatus?.configuredQuotaBytes != null) {
+                        val periodTag = if (qStatus.periodType == QuotaPeriodType.DAILY) {
+                            stringResource(R.string.analytics_quota_period_daily)
+                        } else {
+                            stringResource(R.string.analytics_quota_period_monthly)
+                        }
                         Spacer(Modifier.height(4.dp))
-                        LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
+                        Text(
+                            "${stringResource(R.string.overview_network_quota_title)} • $periodTag",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        Text(
+                            "${stringResource(R.string.overview_quota_used)}: ${SpeedFormatter.formatDataVolume(qStatus.measuredUsageBytes)} • " +
+                                "${stringResource(R.string.overview_quota_remaining)}: ${SpeedFormatter.formatDataVolume(qStatus.remainingBytes ?: 0L)}",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        LinearProgressIndicator(
+                            progress = { qStatus.usageRatio.toFloat().coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else if (net != null) {
+                        Text(
+                            stringResource(R.string.overview_quota_not_set),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
+
                     if (net != null) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             AssistChip(
                                 onClick = {
-                                    val nextOverride = if (net.isHotspot) false else true
+                                    val nextOverride = !net.isHotspot
                                     onToggleHotspotOverride(net.fingerprintId, nextOverride)
                                 },
                                 label = { Text(if (net.isHotspot) "Hotspot: ${net.confidence.name}" else "Fixed LAN / Wi-Fi") },
@@ -209,8 +286,12 @@ fun OverviewScreen(
                     val bal = state.vodafoneState.metadata.balanceAmount
                         ?.let { "${String.format(Locale.US, "%.2f", it)} ${state.vodafoneState.metadata.balanceCurrency}" } ?: "—"
                     Text("Vodafone Data: $remData • Balance: $bal")
-                    state.routerSnapshot?.let { r ->
+                    val r = state.routerSnapshot
+                    val gen = state.genericRouterInfo
+                    if (r != null) {
                         Text("Router ${r.modelName} (${r.networkTypeLabel}): ${r.wifiClientCount} clients • RSRP ${r.rsrpDbm ?: "—"} dBm")
+                    } else if (gen != null && gen.gatewayIp != null) {
+                        Text("Gateway ${gen.modelName} (${gen.gatewayIp}): ${gen.connectionStatus}")
                     }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = onOpenVodafoneTab, modifier = Modifier.weight(1f)) { Text("Open Vodafone") }

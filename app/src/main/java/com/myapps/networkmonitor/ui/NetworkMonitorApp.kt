@@ -183,7 +183,7 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
                                 Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = "User Guide")
                             }
                             IconButton(onClick = {
-                                viewModel.refreshKnownNetworksAndAnalytics()
+                                viewModel.queryAnalytics(state.analyticsQuery)
                                 navController.navigate(Routes.ANALYTICS) { launchSingleTop = true }
                             }) {
                                 Icon(Icons.Default.Analytics, contentDescription = "Analytics")
@@ -330,8 +330,8 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
                 composable(Routes.ANALYTICS) {
                     AnalyticsScreen(
                         state = state,
-                        onSelectNetwork = { id, days -> viewModel.refreshKnownNetworksAndAnalytics(id, days) },
-                        onSetMonthlyQuota = viewModel::setMonthlyQuota,
+                        onQueryAnalytics = viewModel::queryAnalytics,
+                        onSaveQuotaConfig = viewModel::saveNetworkQuotaConfig,
                         onDeleteNetwork = viewModel::deleteSavedNetwork,
                         onExportCsv = {
                             viewModel.exportCsvAndShare { shareIntent ->
@@ -401,7 +401,7 @@ fun NetworkMonitorApp(viewModel: MainViewModel = hiltViewModel()) {
                         onNavigateRoute = { target ->
                             val isBottomTab = bottomTabs.any { it.route == target }
                             if (target == Routes.ANALYTICS) {
-                                viewModel.refreshKnownNetworksAndAnalytics()
+                                viewModel.queryAnalytics(state.analyticsQuery)
                             }
                             navController.navigate(target) {
                                 if (isBottomTab) {

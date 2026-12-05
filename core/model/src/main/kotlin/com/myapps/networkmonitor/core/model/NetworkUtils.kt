@@ -101,7 +101,15 @@ object PrivateIpGuard {
     }
 }
 
+data class LayeredIdentityResult(
+    val fingerprintId: String,
+    val identitySource: IdentitySource,
+    val identityConfidence: IdentityConfidence,
+)
+
 object NetworkFingerprintCalculator {
+    private val redactedMacs = setOf("02:00:00:00:00:00", "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff")
+
     fun computeFingerprint(
         gatewayMacOrBssid: String?,
         subnetCidr: String?,
@@ -110,7 +118,91 @@ object NetworkFingerprintCalculator {
         val normalizedMac = gatewayMacOrBssid?.let { MacAddressUtils.normalizeMac(it) } ?: "no_gateway_mac"
         val normalizedCidr = (subnetCidr ?: "no_subnet_cidr").lowercase(Locale.US).trim()
         val normalizedIf = interfaceOrTransportKey.lowercase(Locale.US).trim()
-        val payload = "$normalizedMac|$normalizedCidr|$normalizedIf"
+        return sha256Hex("$normalizedMac|$normalizedCidr|$normalizedIf")
+    }
+
+    /**
+     * Layered persistent identity resolution that:
+     * - Distinguishes distinct routers even when SSIDs match (via BSSID or gateway+subnet).
+     * - Keeps cellular SIM/carrier identity stable across transient IP/interface resets.
+     * - Never falls back to volatile client IP addresses or redacted placeholder MACs (02:00:00:00:00:00).
+     */
+    fun computeLayeredIdentity(
+        transportType: NetworkTransportType,
+        bssidOrGatewayMac: String?,
+        ssid: String?,
+        carrierName: String?,
+        subscriptionKey: String?,
+        gatewayIp: String?,
+        subnetCidr: String?,
+        interfaceName: String,
+    ): LayeredIdentityResult {
+        val cleanMac = bssidOrGatewayMac
+            ?.let { MacAddressUtils.normalizeMac(it) }
+            ?.takeUnless { it in redactedMacs }
+        val cleanSsid = SsidSanitizer.sanitize(ssid)?.lowercase(Locale.US)
+        val cleanGateway = gatewayIp?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanCidr = subnetCidr?.lowercase(Locale.US)?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanCarrier = SsidSanitizer.sanitizeCarrierName(carrierName)?.lowercase(Locale.US)
+        val cleanSub = subscriptionKey?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanIface = interfaceName.lowercase(Locale.US).trim().ifEmpty { transportType.wireValue }
+
+        return when (transportType) {
+            NetworkTransportType.WIFI -> when {
+                cleanMac != null -> LayeredIdentityResult(
+                    fingerprintId = sha256Hex("wifi_bssid|$cleanMac|${cleanCidr ?: "no_cidr"}"),
+                    identitySource = IdentitySource.WIFI_BSSID_SUBNET,
+                    identityConfidence = IdentityConfidence.HIGH,
+                )
+                cleanSsid != null && (cleanGateway != null || cleanCidr != null) -> LayeredIdentityResult(
+                    fingerprintId = sha256Hex("wifi_ssid_gw|$cleanSsid|${cleanGateway ?: "no_gw"}|${cleanCidr ?: "no_cidr"}"),
+                    identitySource = IdentitySource.WIFI_SSID_GATEWAY,
+                    identityConfidence = IdentityConfidence.MEDIUM,
+                )
+                cleanGateway != null || cleanCidr != null -> LayeredIdentityResult(
+                    fingerprintId = sha256Hex("wifi_gw|${cleanGateway ?: "no_gw"}|${cleanCidr ?: "no_cidr"}"),
+                    identitySource = IdentitySource.GATEWAY_SUBNET,
+                    identityConfidence = IdentityConfidence.LOW,
+                )
+                else -> LayeredIdentityResult(
+                    fingerprintId = sha256Hex("wifi_iface|$cleanIface"),
+                    identitySource = IdentitySource.INTERFACE_FALLBACK,
+                    identityConfidence = IdentityConfidence.RESTRICTED,
+                )
+            }
+            NetworkTransportType.CELLULAR -> when {
+                cleanSub != null || cleanCarrier != null -> LayeredIdentityResult(
+                    fingerprintId = sha256Hex("cell|${cleanSub ?: "sub0"}|${cleanCarrier ?: "carrier_unknown"}"),
+                    identitySource = IdentitySource.CELLULAR_CARRIER,
+                    identityConfidence = if (cleanCarrier != null) IdentityConfidence.HIGH else IdentityConfidence.MEDIUM,
+                )
+                else -> LayeredIdentityResult(
+                    fingerprintId = sha256Hex("cell_iface|${transportType.wireValue}"),
+                    identitySource = IdentitySource.INTERFACE_FALLBACK,
+                    identityConfidence = IdentityConfidence.LOW,
+                )
+            }
+            else -> when {
+                cleanMac != null -> LayeredIdentityResult(
+                    fingerprintId = sha256Hex("${transportType.wireValue}_mac|$cleanMac|${cleanCidr ?: "no_cidr"}"),
+                    identitySource = IdentitySource.WIFI_BSSID_SUBNET,
+                    identityConfidence = IdentityConfidence.HIGH,
+                )
+                cleanGateway != null || cleanCidr != null -> LayeredIdentityResult(
+                    fingerprintId = sha256Hex("${transportType.wireValue}_gw|${cleanGateway ?: "no_gw"}|${cleanCidr ?: "no_cidr"}"),
+                    identitySource = IdentitySource.GATEWAY_SUBNET,
+                    identityConfidence = IdentityConfidence.MEDIUM,
+                )
+                else -> LayeredIdentityResult(
+                    fingerprintId = sha256Hex("${transportType.wireValue}_iface|$cleanIface"),
+                    identitySource = IdentitySource.INTERFACE_FALLBACK,
+                    identityConfidence = IdentityConfidence.LOW,
+                )
+            }
+        }
+    }
+
+    private fun sha256Hex(payload: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(payload.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(Locale.US, it) }
     }
@@ -149,24 +241,52 @@ object NetworkDisplayNameFormatter {
 }
 
 /**
- * Pure decoupled counter rate engine reproducing TrafficMonitor.swift baselines and independent Rx/Tx resets.
+ * Pure decoupled counter rate engine reproducing baselines, independent Rx/Tx resets,
+ * checkpoint seeding across process restarts, and VPN overlap deduplication.
  */
 class TrafficRateCalculator {
     private var activeInterface: String? = null
     private var lastBytesIn: Long? = null
     private var lastBytesOut: Long? = null
     private var lastTimestampNanos: Long? = null
+    private var lastVpnOverlapIn: Long? = null
+    private var lastVpnOverlapOut: Long? = null
 
     fun resetBaseline() {
         lastBytesIn = null
         lastBytesOut = null
         lastTimestampNanos = null
+        lastVpnOverlapIn = null
+        lastVpnOverlapOut = null
     }
 
-    fun sample(counters: InterfaceCounters, nowEpochMs: Long = System.currentTimeMillis()): TrafficTick {
+    fun seedBaseline(
+        interfaceName: String,
+        bytesIn: Long,
+        bytesOut: Long,
+        timestampNanos: Long,
+        vpnOverlapIn: Long = 0L,
+        vpnOverlapOut: Long = 0L,
+    ) {
+        activeInterface = interfaceName
+        lastBytesIn = bytesIn
+        lastBytesOut = bytesOut
+        lastTimestampNanos = timestampNanos
+        lastVpnOverlapIn = vpnOverlapIn
+        lastVpnOverlapOut = vpnOverlapOut
+    }
+
+    fun sample(
+        counters: InterfaceCounters,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        vpnOverlapRxBytes: Long = 0L,
+        vpnOverlapTxBytes: Long = 0L,
+    ): TrafficTick {
         val prevIn = lastBytesIn
         val prevOut = lastBytesOut
         val prevNs = lastTimestampNanos
+        val prevVpnIn = lastVpnOverlapIn ?: 0L
+        val prevVpnOut = lastVpnOverlapOut ?: 0L
 
         val sameInterface = activeInterface == counters.interfaceName
         val hasBaseline = prevIn != null && prevOut != null && prevNs != null
@@ -175,6 +295,8 @@ class TrafficRateCalculator {
             lastBytesIn = counters.bytesIn
             lastBytesOut = counters.bytesOut
             lastTimestampNanos = counters.timestampNanos
+            lastVpnOverlapIn = vpnOverlapRxBytes
+            lastVpnOverlapOut = vpnOverlapTxBytes
             return TrafficTick(
                 interfaceName = counters.interfaceName,
                 bytesInDelta = 0L,
@@ -188,8 +310,16 @@ class TrafficRateCalculator {
 
         val resetIn = counters.bytesIn < prevIn
         val resetOut = counters.bytesOut < prevOut
-        val deltaIn = if (resetIn) counters.bytesIn.coerceAtLeast(0L) else (counters.bytesIn - prevIn)
-        val deltaOut = if (resetOut) counters.bytesOut.coerceAtLeast(0L) else (counters.bytesOut - prevOut)
+        val rawDeltaIn = if (resetIn) counters.bytesIn.coerceAtLeast(0L) else (counters.bytesIn - prevIn)
+        val rawDeltaOut = if (resetOut) counters.bytesOut.coerceAtLeast(0L) else (counters.bytesOut - prevOut)
+
+        val vpnDeltaIn = if (vpnOverlapRxBytes >= prevVpnIn) vpnOverlapRxBytes - prevVpnIn else vpnOverlapRxBytes.coerceAtLeast(0L)
+        val vpnDeltaOut = if (vpnOverlapTxBytes >= prevVpnOut) vpnOverlapTxBytes - prevVpnOut else vpnOverlapTxBytes.coerceAtLeast(0L)
+
+        // When TrafficStats.getTotal* includes tun0 alongside physical wlan0/rmnet0, deduct tun/relay overlap
+        // rather than double-counting 2x while ensuring delta never drops below zero.
+        val deltaIn = (rawDeltaIn - vpnDeltaIn).coerceAtLeast(0L)
+        val deltaOut = (rawDeltaOut - vpnDeltaOut).coerceAtLeast(0L)
 
         val deltaNs = if (counters.timestampNanos > prevNs) counters.timestampNanos - prevNs else 0L
         val deltaSeconds = deltaNs / 1_000_000_000.0
@@ -199,6 +329,8 @@ class TrafficRateCalculator {
         lastBytesIn = counters.bytesIn
         lastBytesOut = counters.bytesOut
         lastTimestampNanos = counters.timestampNanos
+        lastVpnOverlapIn = vpnOverlapRxBytes
+        lastVpnOverlapOut = vpnOverlapTxBytes
 
         return TrafficTick(
             interfaceName = counters.interfaceName,

@@ -38,8 +38,22 @@ class AppQuotaEvaluator(
         context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
 
     private val notifiedLevels = ConcurrentHashMap<String, Pair<String, Int>>()
+    private val lastActivePeriodKeys = ConcurrentHashMap<String, String>()
     @Volatile
     private var lastEvalMs: Long = 0L
+
+    fun appsToUnblockOnPeriodRollover(rules: List<AppRuleRecord>): List<AppRuleRecord> {
+        val toUnblock = mutableListOf<AppRuleRecord>()
+        for (rule in rules) {
+            val isMonthly = rule.quotaPeriod.equals("monthly", ignoreCase = true)
+            val currentKey = periodKey(isMonthly)
+            val prevKey = lastActivePeriodKeys.put(rule.appId, currentKey)
+            if (prevKey != null && prevKey != currentKey && rule.hotspotShieldBlocked && (rule.quotaBytes ?: 0L) > 0L) {
+                toUnblock += rule.copy(hotspotShieldBlocked = false)
+            }
+        }
+        return toUnblock
+    }
 
     fun hasUsageAccess(): Boolean {
         val ops = appOps ?: return false
@@ -98,8 +112,18 @@ class AppQuotaEvaluator(
         val quotaBytes = rule.quotaBytes ?: return
         val isMonthly = rule.quotaPeriod.equals("monthly", ignoreCase = true)
         val key = periodKey(isMonthly)
-        val usageMap = uidUsageByPeriod.getOrPut(key) {
-            queryUidBytes(periodStartMs(isMonthly), nowMs, mobileOnly = isCellularActive || rule.quotaHotspotOnly)
+        lastActivePeriodKeys[rule.appId] = key
+        val scope = if (rule.quotaHotspotOnly) {
+            if (isCellularActive) "hotspot_mobile" else "hotspot_wifi"
+        } else {
+            "all_transports"
+        }
+        val usageMap = uidUsageByPeriod.getOrPut("${key}_$scope") {
+            if (rule.quotaHotspotOnly) {
+                queryUidBytes(periodStartMs(isMonthly), nowMs, mobileOnly = isCellularActive)
+            } else {
+                queryCombinedUidBytes(periodStartMs(isMonthly), nowMs)
+            }
         }
         val uid = resolveUid(rule.appId) ?: return
         val usedBytes = usageMap[uid] ?: 0L
@@ -137,6 +161,19 @@ class AppQuotaEvaluator(
             context.packageManager.getApplicationInfo(pkg, 0).uid
         }
     }.getOrNull()
+
+    @Suppress("DEPRECATION")
+    private fun queryCombinedUidBytes(fromMs: Long, toMs: Long): Map<Int, Long> {
+        val wifiMap = queryUidBytes(fromMs, toMs, mobileOnly = false)
+        val mobileMap = queryUidBytes(fromMs, toMs, mobileOnly = true)
+        if (mobileMap.isEmpty()) return wifiMap
+        if (wifiMap.isEmpty()) return mobileMap
+        val merged = HashMap<Int, Long>(wifiMap)
+        for ((uid, bytes) in mobileMap) {
+            merged[uid] = (merged[uid] ?: 0L) + bytes
+        }
+        return merged
+    }
 
     @Suppress("DEPRECATION")
     private fun queryUidBytes(fromMs: Long, toMs: Long, mobileOnly: Boolean): Map<Int, Long> {

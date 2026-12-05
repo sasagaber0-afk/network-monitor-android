@@ -1,0 +1,186 @@
+package com.myapps.networkmonitor
+
+import android.content.Context
+import android.content.Intent
+import androidx.test.core.app.ApplicationProvider
+import com.myapps.networkmonitor.core.analytics.AnalyticsQuery
+import com.myapps.networkmonitor.core.analytics.UsageAnalyticsEngine
+import com.myapps.networkmonitor.core.companion.VodafoneCompanionSyncClient
+import com.myapps.networkmonitor.core.database.DatabaseModule
+import com.myapps.networkmonitor.core.database.FlushTrigger
+import com.myapps.networkmonitor.core.database.NetworkDatabaseRepository
+import com.myapps.networkmonitor.core.database.UsageAccumulator
+import com.myapps.networkmonitor.core.model.AnalyticsTimeRange
+import com.myapps.networkmonitor.core.model.AppRuleRecord
+import com.myapps.networkmonitor.core.model.ConnectionType
+import com.myapps.networkmonitor.core.model.HotspotConfidence
+import com.myapps.networkmonitor.core.model.MeasurementQuality
+import com.myapps.networkmonitor.core.model.MeasurementSource
+import com.myapps.networkmonitor.core.model.NetworkIdentity
+import com.myapps.networkmonitor.core.model.NetworkQuotaConfig
+import com.myapps.networkmonitor.core.model.NetworkTransportType
+import com.myapps.networkmonitor.core.model.QuotaPeriodType
+import com.myapps.networkmonitor.core.model.TrafficTick
+import com.myapps.networkmonitor.core.model.VodafoneAccountState
+import com.myapps.networkmonitor.core.model.VodafoneGatewayConfig
+import com.myapps.networkmonitor.core.model.VodafoneGatewayMode
+import com.myapps.networkmonitor.core.security.InMemorySecretVault
+import com.myapps.networkmonitor.core.vpn.VpnGuardController
+import com.myapps.networkmonitor.service.BootCompletedReceiver
+import com.myapps.networkmonitor.service.MonitorRuntimeHub
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.time.Instant
+
+@RunWith(RobolectricTestRunner::class)
+class NetworkPipelineIntegrationTests {
+
+    @Test
+    fun `end-to-end accounting pipeline preserves consistent totals across Accumulator, Hub Quota, Analytics, and CSV`() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val dbFile = ctx.getDatabasePath(com.myapps.networkmonitor.core.database.UsageStoreDatabase.DB_NAME)
+        dbFile.parentFile?.mkdirs()
+        dbFile.delete()
+        File(dbFile.parentFile, "${dbFile.name}-wal").delete()
+        File(dbFile.parentFile, "${dbFile.name}-shm").delete()
+
+        val db = DatabaseModule.provideUsageStoreDatabase(ctx)
+        try {
+            val vault = InMemorySecretVault()
+            val repo = NetworkDatabaseRepository(db, vault)
+            val acc = UsageAccumulator(
+                flushIntervalMs = 60_000L,
+                volumeThresholdBytes = 100_000_000L,
+                onEnsureNetwork = { repo.ensureNetwork(it) },
+                onFlushBuckets = { repo.flushHourlyBuckets(it) },
+                onLoadLifetimeBytes = { netId ->
+                    val s = repo.db.usageHourlyDao().sumSince(netId, 0L)
+                    s.totalIn to s.totalOut
+                },
+            )
+            val hub = MonitorRuntimeHub(repo, vault, VodafoneCompanionSyncClient(), acc)
+            val analytics = UsageAnalyticsEngine(repo)
+
+            val nowMs = System.currentTimeMillis()
+            val net1 = NetworkIdentity(
+                fingerprintId = "net_fiber_office",
+                gatewayMac = "aa:bb:cc:dd:ee:01",
+                gatewayIp = "192.168.1.1",
+                subnetCidr = "192.168.1.0/24",
+                interfaceName = "wlan0",
+                transportType = NetworkTransportType.WIFI,
+                ssid = "OfficeFiber",
+                isHotspot = false,
+                confidence = HotspotConfidence.UNMETERED,
+                score = 0,
+                connectionType = ConnectionType.WIFI,
+                measurementSource = MeasurementSource.TRAFFIC_STATS_TOTAL,
+                measurementQuality = MeasurementQuality.MEASURED,
+            )
+
+            acc.setActiveNetwork(net1)
+            acc.record(TrafficTick("wlan0", 300_000_000L, 100_000_000L, 1_000.0, 500.0, false, nowMs))
+
+            repo.saveNetworkQuotaConfig(
+                NetworkQuotaConfig(
+                    networkId = "net_fiber_office",
+                    enabled = true,
+                    quotaBytes = 1_000_000_000L,
+                    periodType = QuotaPeriodType.DAILY,
+                    unit = "GB",
+                    warningThresholdsPct = listOf(50, 80, 90, 100),
+                )
+            )
+            val entity = db.networkDao().getById("net_fiber_office")
+            assertNotNull(entity)
+
+            // Even BEFORE SQLite flush, Hub + Analytics include RAM delta
+            hub.refreshCycleUsageForNetwork("net_fiber_office", entity, MeasurementQuality.MEASURED)
+            val uiBeforeFlush = hub.uiState.value
+            assertEquals(300_000_000L, uiBeforeFlush.todayBytesIn)
+            assertEquals(100_000_000L, uiBeforeFlush.todayBytesOut)
+            assertEquals(600_000_000L, uiBeforeFlush.activeQuotaStatus?.remainingBytes)
+
+            val reportBeforeFlush = analytics.queryReport(
+                AnalyticsQuery(AnalyticsTimeRange.TODAY, networkId = "net_fiber_office"),
+                acc.uncommittedSnapshot(),
+                Instant.ofEpochMilli(nowMs).epochSecond,
+            )
+            assertEquals(400_000_000L, reportBeforeFlush.totalBytes)
+
+            // Flush to SQLite -> totals remain exact (no double counting!) and CSV reflects same bytes
+            acc.flush(FlushTrigger.MANUAL)
+            hub.refreshCycleUsageForNetwork("net_fiber_office", entity, MeasurementQuality.MEASURED)
+            assertEquals(600_000_000L, hub.uiState.value.activeQuotaStatus?.remainingBytes)
+
+            val reportAfterFlush = analytics.queryReport(
+                AnalyticsQuery(AnalyticsTimeRange.TODAY, networkId = "net_fiber_office"),
+                acc.uncommittedSnapshot(),
+                Instant.ofEpochMilli(nowMs).epochSecond,
+            )
+            assertEquals(400_000_000L, reportAfterFlush.totalBytes)
+
+            val csvOut = ByteArrayOutputStream()
+            repo.exportUsageCsv(csvOut, Instant.ofEpochMilli(nowMs).epochSecond)
+            val csvText = csvOut.toString("UTF-8")
+            assertTrue(csvText.contains("OfficeFiber"))
+            assertTrue(csvText.contains("300000000"))
+            assertTrue(csvText.contains("100000000"))
+
+            // Transitioning to null (Disconnected) zeros active UI counters
+            hub.refreshCycleUsageForNetwork(null, null)
+            assertEquals(0L, hub.uiState.value.todayBytesIn)
+            assertEquals(0L, hub.uiState.value.cycleUsedBytes)
+            assertNull(hub.uiState.value.activeQuotaStatus)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `VpnGuardController hydrates persisted app rules and guard mode after process restart and BootCompletedReceiver ignores unrelated actions`() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val dbFile = ctx.getDatabasePath(com.myapps.networkmonitor.core.database.UsageStoreDatabase.DB_NAME)
+        dbFile.parentFile?.mkdirs()
+        dbFile.delete()
+        File(dbFile.parentFile, "${dbFile.name}-wal").delete()
+        File(dbFile.parentFile, "${dbFile.name}-shm").delete()
+
+        val db = DatabaseModule.provideUsageStoreDatabase(ctx)
+        try {
+            val repo = NetworkDatabaseRepository(db, InMemorySecretVault())
+            repo.saveAppRule(AppRuleRecord("com.video.app", "Video", quotaBytes = 5_000L, downloadLimitBps = 128_000L, hotspotShieldBlocked = true))
+            repo.saveVodafoneState(
+                VodafoneAccountState(
+                    gatewayConfig = VodafoneGatewayConfig(
+                        mode = VodafoneGatewayMode.DATA_SAVER,
+                        customBlockedDomains = listOf("ads.example.com"),
+                    ),
+                )
+            )
+
+            val controller = VpnGuardController(ctx)
+            assertFalse(controller.isHydratedFromPersistence)
+            controller.hydrateFromRepositoryIfNeeded(repo)
+            assertTrue(controller.isHydratedFromPersistence)
+            assertEquals(VodafoneGatewayMode.DATA_SAVER, controller.snapshot.value.mode)
+            assertTrue("com.video.app" in controller.snapshot.value.blockedPackages)
+            assertEquals(128_000L, controller.snapshot.value.packageRateLimitsBps["com.video.app"])
+            assertEquals(listOf("ads.example.com"), controller.snapshot.value.customBlockedDomains)
+
+            // BootCompletedReceiver must safely ignore non-boot actions without throwing
+            BootCompletedReceiver().onReceive(ctx, Intent("android.intent.action.AIRPLANE_MODE"))
+        } finally {
+            db.close()
+        }
+    }
+}

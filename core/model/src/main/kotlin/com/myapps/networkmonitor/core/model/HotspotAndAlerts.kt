@@ -98,6 +98,30 @@ class HotspotClassifier {
     }
 }
 
+class TimestampedSurgeWindow(private val windowSeconds: Long = 300L) {
+    private data class Sample(val epochSec: Long, val bytes: Long)
+    private val window = ArrayDeque<Sample>()
+    var rollingSumBytes: Long = 0L
+        private set
+
+    fun push(bytes: Long, nowEpochSec: Long): Long {
+        val safe = bytes.coerceAtLeast(0L)
+        val cutoff = nowEpochSec - windowSeconds
+        while (window.isNotEmpty() && window.first().epochSec < cutoff) {
+            val evicted = window.removeFirst()
+            rollingSumBytes = (rollingSumBytes - evicted.bytes).coerceAtLeast(0L)
+        }
+        window.addLast(Sample(nowEpochSec, safe))
+        rollingSumBytes += safe
+        return rollingSumBytes
+    }
+
+    fun clear() {
+        window.clear()
+        rollingSumBytes = 0L
+    }
+}
+
 class SurgeRingBuffer(private val capacity: Int = 300) {
     private val window = ArrayDeque<Long>(capacity)
     var rollingSumBytes: Long = 0L
@@ -127,17 +151,47 @@ class QuotaAlertEvaluator(
     private val surgeCooldownSec: Long = 15L * 60L,
 ) {
     private val notifiedThresholds = mutableMapOf<String, MutableSet<Int>>()
-    private val lastCycleStarts = mutableMapOf<String, Long>()
+    private val lastPeriodKeys = mutableMapOf<String, String>()
     private val lastQuotaLimits = mutableMapOf<String, Long>()
     private val rolloverReminderSent = mutableSetOf<String>()
-    private val surgeBuffers = mutableMapOf<String, SurgeRingBuffer>()
-    private val sustainedHighRateSeconds = mutableMapOf<String, Int>()
+    private val surgeWindows = mutableMapOf<String, TimestampedSurgeWindow>()
+    private val highRateStartedAtSec = mutableMapOf<String, Long?>()
     private val lastSurgeAlertEpochSec = mutableMapOf<String, Long>()
 
     data class EvaluationResult(
         val emittedAlerts: List<QuotaNotificationEvent>,
         val visualState: VisualAlertState,
     )
+
+    fun seedFiredThresholds(networkId: String, periodKey: String, thresholds: Set<Int>) {
+        lastPeriodKeys["${networkId}_$periodKey"] = periodKey
+        notifiedThresholds.getOrPut("${networkId}_$periodKey") { mutableSetOf() }.addAll(thresholds)
+    }
+
+    fun getFiredThresholds(networkId: String, periodKey: String): Set<Int> =
+        notifiedThresholds["${networkId}_$periodKey"]?.toSet().orEmpty()
+
+    fun evaluateNetworkQuotaStatus(
+        config: NetworkQuotaConfig,
+        measuredUsageBytes: Long,
+        measurementQuality: MeasurementQuality = MeasurementQuality.MEASURED,
+    ): NetworkQuotaStatus {
+        val quota = config.quotaBytes?.takeIf { config.enabled && it > 0L }
+        val used = measuredUsageBytes.coerceAtLeast(0L)
+        val remaining = quota?.let { (it - used).coerceAtLeast(0L) }
+        val ratio = if (quota != null && quota > 0L) (used.toDouble() / quota.toDouble()).coerceIn(0.0, 2.0) else 0.0
+        val reliable = measurementQuality == MeasurementQuality.MEASURED || measurementQuality == MeasurementQuality.ESTIMATED
+        return NetworkQuotaStatus(
+            networkId = config.networkId,
+            configuredQuotaBytes = quota,
+            measuredUsageBytes = used,
+            remainingBytes = remaining,
+            usageRatio = ratio,
+            periodType = config.periodType,
+            isReliable = reliable,
+            measurementQuality = measurementQuality,
+        )
+    }
 
     fun evaluate(
         networkId: String,
@@ -153,85 +207,94 @@ class QuotaAlertEvaluator(
         culpritDisplayName: String? = null,
         notificationsAllowed: Boolean = true,
         nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+        warningThresholdsPct: List<Int> = listOf(50, 80, 90, 100),
+        periodType: QuotaPeriodType = QuotaPeriodType.MONTHLY,
+        periodKey: String = "${periodType.wireValue}_$cycleStartEpochSec",
     ): EvaluationResult {
-        val prevCycleStart = lastCycleStarts[networkId]
-        if (prevCycleStart != null && cycleStartEpochSec > prevCycleStart) {
-            notifiedThresholds[networkId]?.clear()
+        val stateKey = "${networkId}_$periodKey"
+        val prevPeriodKey = lastPeriodKeys[networkId]
+        if (prevPeriodKey != null && prevPeriodKey != periodKey) {
+            notifiedThresholds.remove("${networkId}_$prevPeriodKey")
         }
-        lastCycleStarts[networkId] = cycleStartEpochSec
+        lastPeriodKeys[networkId] = periodKey
 
         val alerts = mutableListOf<QuotaNotificationEvent>()
         var surgeFiredNow = false
 
-        // Reset threshold marks if user increased monthly quota
         val prevQuota = lastQuotaLimits[networkId]
         if (monthlyQuotaBytes != null && prevQuota != null && monthlyQuotaBytes > prevQuota) {
-            notifiedThresholds[networkId]?.clear()
+            notifiedThresholds[stateKey]?.clear()
         }
         if (monthlyQuotaBytes != null) {
             lastQuotaLimits[networkId] = monthlyQuotaBytes
         }
 
-        // 1. 4-Tier Cycle Thresholds (50 / 80 / 90 / 100%)
         val pct = if (monthlyQuotaBytes != null && monthlyQuotaBytes > 0L) {
             (cycleUsedBytes.toDouble() / monthlyQuotaBytes.toDouble()) * 100.0
         } else {
             0.0
         }
+        val normalizedThresholds = warningThresholdsPct
+            .filter { it in 1..100 }
+            .distinct()
+            .sortedDescending()
+            .ifEmpty { listOf(100, 90, 80, 50) }
+
         if (monthlyQuotaBytes != null && monthlyQuotaBytes > 0L) {
-            val fired = notifiedThresholds.getOrPut(networkId) { mutableSetOf() }
-            val tiers = listOf(
-                100 to QuotaAlertSeverity.CRITICAL,
-                90 to QuotaAlertSeverity.URGENT,
-                80 to QuotaAlertSeverity.CAUTION,
-                50 to QuotaAlertSeverity.INFORMATIONAL,
-            )
-            for ((mark, sev) in tiers) {
-                if (pct >= mark && mark !in fired) {
-                    fired += mark
-                    alerts += QuotaNotificationEvent(
-                        id = "quota_${mark}_$networkId",
-                        title = "$networkName: Quota ${mark}% Reached",
-                        body = "Used ${SpeedFormatter.formatDataVolume(cycleUsedBytes)} of ${SpeedFormatter.formatDataVolume(monthlyQuotaBytes)} (${pct.roundToInt()}%).",
-                        severity = sev,
-                        threshold = mark,
-                    )
-                    break // highest crossed threshold per tick
+            val fired = notifiedThresholds.getOrPut(stateKey) { mutableSetOf() }
+            val hitMark = normalizedThresholds.firstOrNull { mark -> pct >= mark && mark !in fired }
+            if (hitMark != null) {
+                fired += hitMark
+                val sev = when {
+                    hitMark >= 100 -> QuotaAlertSeverity.CRITICAL
+                    hitMark >= 90 -> QuotaAlertSeverity.URGENT
+                    hitMark >= 80 -> QuotaAlertSeverity.CAUTION
+                    else -> QuotaAlertSeverity.INFORMATIONAL
                 }
+                val periodLabel = if (periodType == QuotaPeriodType.DAILY) "Daily" else "Monthly"
+                alerts += QuotaNotificationEvent(
+                    id = "quota_${hitMark}_${networkId}_$periodKey",
+                    title = "$networkName: $periodLabel Quota ${hitMark}% Reached",
+                    body = "Used ${SpeedFormatter.formatDataVolume(cycleUsedBytes)} of ${SpeedFormatter.formatDataVolume(monthlyQuotaBytes)} (${pct.roundToInt()}%).",
+                    severity = sev,
+                    threshold = hitMark,
+                )
             }
 
-            // 2. 24-Hour Pre-Reset Rollover Reminder
-            val secLeft = nextResetEpochSec - nowEpochSec
-            val cycleKey = "${networkId}_$cycleStartEpochSec"
-            if (secLeft in 1..86_400 && cycleKey !in rolloverReminderSent) {
-                rolloverReminderSent += cycleKey
-                val rem = (monthlyQuotaBytes - cycleUsedBytes).coerceAtLeast(0L)
-                alerts += QuotaNotificationEvent(
-                    id = "quota_rollover_$cycleKey",
-                    title = "$networkName Resets Within 24h",
-                    body = "Remaining this cycle: ${SpeedFormatter.formatDataVolume(rem)}.",
-                    severity = QuotaAlertSeverity.INFORMATIONAL,
-                    threshold = -2,
-                )
+            if (periodType == QuotaPeriodType.MONTHLY) {
+                val secLeft = nextResetEpochSec - nowEpochSec
+                val cycleKey = "${networkId}_$cycleStartEpochSec"
+                if (secLeft in 1..86_400 && cycleKey !in rolloverReminderSent) {
+                    rolloverReminderSent += cycleKey
+                    val rem = (monthlyQuotaBytes - cycleUsedBytes).coerceAtLeast(0L)
+                    alerts += QuotaNotificationEvent(
+                        id = "quota_rollover_$cycleKey",
+                        title = "$networkName Resets Within 24h",
+                        body = "Remaining this cycle: ${SpeedFormatter.formatDataVolume(rem)}.",
+                        severity = QuotaAlertSeverity.INFORMATIONAL,
+                        threshold = -2,
+                    )
+                }
             }
         }
 
-        // 3. Hotspot / Quota Surge Anomaly Detector
+        // Timestamp-based 300s surge detector decoupled from adaptive polling intervals
         if (isHotspot || (monthlyQuotaBytes != null && monthlyQuotaBytes > 0L)) {
-            val buf = surgeBuffers.getOrPut(networkId) { SurgeRingBuffer(300) }
-            val windowSum = buf.push(tickBytesDelta)
-            val highSec = if (tickRateBps >= surgeRateThresholdBps) {
-                (sustainedHighRateSeconds[networkId] ?: 0) + 1
+            val buf = surgeWindows.getOrPut(networkId) { TimestampedSurgeWindow(300L) }
+            val windowSum = buf.push(tickBytesDelta, nowEpochSec)
+            val highElapsedSec = if (tickRateBps >= surgeRateThresholdBps) {
+                val start = highRateStartedAtSec[networkId] ?: nowEpochSec.also { highRateStartedAtSec[networkId] = it }
+                (nowEpochSec - start).toInt()
             } else {
+                highRateStartedAtSec[networkId] = null
                 0
             }
-            sustainedHighRateSeconds[networkId] = highSec
 
-            val triggered = windowSum >= surgeVolumeThreshold || highSec >= surgeSustainedSeconds
+            val triggered = windowSum >= surgeVolumeThreshold || highElapsedSec >= surgeSustainedSeconds
             val lastSurge = lastSurgeAlertEpochSec[networkId] ?: 0L
             if (triggered && (nowEpochSec - lastSurge) >= surgeCooldownSec) {
                 lastSurgeAlertEpochSec[networkId] = nowEpochSec
-                sustainedHighRateSeconds[networkId] = 0
+                highRateStartedAtSec[networkId] = null
                 surgeFiredNow = true
                 val culpritText = if (!culpritDisplayName.isNullOrBlank()) {
                     " Top consumer: $culpritDisplayName (${SpeedFormatter.format(tickRateBps)})."
@@ -250,7 +313,6 @@ class QuotaAlertEvaluator(
             }
         }
 
-        // 4. Visual Banner & Status Tint Fallback
         val visual = when {
             surgeFiredNow -> VisualAlertState(
                 statusTint = StatusTint.RED,
@@ -261,7 +323,7 @@ class QuotaAlertEvaluator(
             pct >= 100.0 -> VisualAlertState(
                 statusTint = StatusTint.RED,
                 bannerTitle = if (!notificationsAllowed) "$networkName Quota Exceeded (100%)" else null,
-                bannerBody = if (!notificationsAllowed) "Monthly cycle quota exhausted." else null,
+                bannerBody = if (!notificationsAllowed) "Configured network quota exhausted." else null,
                 severity = QuotaAlertSeverity.CRITICAL,
             )
             pct >= 90.0 -> VisualAlertState(
@@ -273,7 +335,7 @@ class QuotaAlertEvaluator(
             pct >= 80.0 -> VisualAlertState(
                 statusTint = StatusTint.ORANGE,
                 bannerTitle = if (!notificationsAllowed) "$networkName Quota Warning (${pct.roundToInt()}%)" else null,
-                bannerBody = if (!notificationsAllowed) "Reached 80% of monthly quota." else null,
+                bannerBody = if (!notificationsAllowed) "Reached 80% of configured quota." else null,
                 severity = QuotaAlertSeverity.CAUTION,
             )
             else -> VisualAlertState()
@@ -283,7 +345,9 @@ class QuotaAlertEvaluator(
     }
 
     fun resetQuotaState(networkId: String) {
-        notifiedThresholds.remove(networkId)
+        val keys = notifiedThresholds.keys.filter { it.startsWith("${networkId}_") }
+        keys.forEach { notifiedThresholds.remove(it) }
         lastQuotaLimits.remove(networkId)
+        lastPeriodKeys.remove(networkId)
     }
 }
