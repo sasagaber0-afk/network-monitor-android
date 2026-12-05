@@ -380,7 +380,7 @@ class AndroidRouteResolver @Inject constructor(
         val isConstrained = !targetCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED) &&
             isMetered && transport == NetworkTransportType.CELLULAR
         val isRoaming = !targetCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING) ||
-            (transport == NetworkTransportType.CELLULAR && runCatching { telephonyManager?.isNetworkRoaming }.getOrDefault(false))
+            (transport == NetworkTransportType.CELLULAR && (runCatching { telephonyManager?.isNetworkRoaming }.getOrNull() ?: false))
         val hotspotHostState = detectHotspotHostState()
 
         return ResolvedRoute(

@@ -33,4 +33,6 @@ dependencies {
     testImplementation(libs.robolectric)
     testImplementation(libs.androidx.test.core)
     testImplementation(libs.room.testing)
+    testImplementation(project(":core:security"))
+    testImplementation(libs.kotlinx.serialization.json)
 }

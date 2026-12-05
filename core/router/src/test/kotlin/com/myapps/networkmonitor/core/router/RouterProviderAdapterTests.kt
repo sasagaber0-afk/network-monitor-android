@@ -16,7 +16,7 @@ import org.junit.Test
 class RouterProviderAdapterTests {
 
     @Test
-    fun `RouterProviderRegistry detects Huawei HiLink, generic HTML gateway, unsupported/public IP, and disconnected`() = runTest {
+    fun `RouterProviderRegistry detects Huawei HiLink, generic HTML gateway, unsupported or public IP, and disconnected`() = runTest {
         val huaweiServer = MockWebServer()
         huaweiServer.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
